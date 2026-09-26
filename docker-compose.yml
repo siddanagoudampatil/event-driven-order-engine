@@ -1,0 +1,20 @@
+services:
+  localstack:
+    container_name: order_engine_localstack
+    image: localstack/localstack:4.4.0
+    ports:
+      - "4566:4566"
+    environment:
+      - SERVICES=sqs,dynamodb
+      - AWS_DEFAULT_REGION=us-east-1
+      - DOCKER_HOST=unix:///var/run/docker.sock
+    volumes:
+      # Lifecycle hook executed once services (SQS & DynamoDB) are ready
+      - "./scripts/localstack-init.sh:/etc/localstack/init/ready.d/localstack-init.sh:ro"
+      - "/var/run/docker.sock:/var/run/docker.sock"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4566/_localstack/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
