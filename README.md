@@ -1,6 +1,6 @@
 # Event-Driven Order Engine
 
-A high-throughput, event-driven e-commerce order processing backend built with Node.js, TypeScript, AWS SQS, and DynamoDB. 
+**Event-Driven Order Engine** is a production-grade, distributed backend system designed to simulate high-throughput e-commerce traffic (e.g., Amazon Prime Day). Built with Node.js and TypeScript, this project demonstrates core distributed systems concepts including asynchronous message queuing (AWS SQS), NoSQL data modeling (DynamoDB), and worker idempotency to prevent duplicate transaction processing. All infrastructure is provisioned via Infrastructure as Code (IaC) using LocalStack.
 
 The engine uses event choreography and optimistic concurrency control to guarantee inventory consistency, high availability, and horizontal scalability during peak order spikes.
 
