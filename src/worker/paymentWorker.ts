@@ -1,0 +1,271 @@
+import {
+  ChangeMessageVisibilityCommand,
+  DeleteMessageCommand,
+  ReceiveMessageCommand,
+  type Message,
+  type SQSClient,
+} from '@aws-sdk/client-sqs';
+import { z } from 'zod';
+import type { WorkerSettings } from '../config';
+import { AmbiguousWriteError, InventoryContentionError } from '../errors';
+import type { Logger } from '../logger';
+import {
+  paymentIdempotencyKey,
+  TransientPaymentError,
+  type PaymentGateway,
+} from '../payments/paymentGateway';
+import type { OrdersRepository } from '../repositories/orders';
+import {
+  EventAlreadyProcessedError,
+  OrderStateConflictError,
+  type SagaDecision,
+  type SagaRepository,
+} from '../repositories/saga';
+import { OrderEventEnvelopeSchema, type OrderEventEnvelope } from '../types';
+import { describeIssues } from '../validation';
+
+/**
+ * What happened to one message. Only outcomes marked "ack" delete it; everything else leaves it
+ * on the queue, so SQS redelivers it after the visibility timeout and, after maxReceiveCount
+ * receives, moves it to the DLQ.
+ */
+export type MessageOutcome =
+  | 'paid' // ack: committed PAID
+  | 'cancelled' // ack: committed CANCELLED + stock released
+  | 'duplicate' // ack: eventId already in ProcessedEvents, no second effect
+  | 'stale' // ack: order no longer INVENTORY_RESERVED; nothing to do
+  | 'retry' // keep: transient payment failure, made visible again after retryDelaySeconds
+  | 'invalid' // keep: unparseable or unknown event type -> DLQ via redrive
+  | 'failed'; // keep: unresolved error or unknown outcome -> redelivered
+
+const ACK: ReadonlySet<MessageOutcome> = new Set(['paid', 'cancelled', 'duplicate', 'stale']);
+const LooseEnvelope = z.object({ eventId: z.unknown(), eventType: z.unknown(), orderId: z.unknown() }).partial();
+
+/** Max length of any value copied from an invalid message into a log line. */
+const MAX_LOGGED_VALUE_CHARS = 100;
+
+/** A field from an untrusted message, logged only if it is a short string. */
+const loggable = (value: unknown): string | undefined =>
+  typeof value === 'string' && value.length <= MAX_LOGGED_VALUE_CHARS ? value : undefined;
+
+export type ParsedMessage =
+  | { readonly ok: true; readonly event: OrderEventEnvelope }
+  | { readonly ok: false; readonly reason: string; readonly eventId?: string; readonly orderId?: string };
+
+/**
+ * Validates a message body. Unknown event types and schema versions are rejected, not guessed.
+ * The rejection reason is size-capped (a few issues, a bounded length), and only short string ids
+ * are echoed, so an oversized or hostile message cannot produce an oversized log line.
+ */
+export function parseMessageBody(body: string | undefined): ParsedMessage {
+  let json: unknown;
+  try {
+    json = JSON.parse(body ?? '');
+  } catch {
+    return { ok: false, reason: 'body is not JSON' };
+  }
+  const parsed = OrderEventEnvelopeSchema.safeParse(json);
+  if (parsed.success) return { ok: true, event: parsed.data };
+  const loose = LooseEnvelope.safeParse(json);
+  const eventId = loose.success ? loggable(loose.data.eventId) : undefined;
+  const orderId = loose.success ? loggable(loose.data.orderId) : undefined;
+  const ids = { ...(eventId !== undefined ? { eventId } : {}), ...(orderId !== undefined ? { orderId } : {}) };
+  if (loose.success && loose.data.eventType !== 'ORDER_CREATED') {
+    const type = loggable(loose.data.eventType);
+    return { ok: false, reason: `unknown event type ${type !== undefined ? JSON.stringify(type) : '(not a short string)'}`, ...ids };
+  }
+  return { ok: false, reason: `invalid envelope: ${describeIssues(parsed.error.issues)}`, ...ids };
+}
+
+export interface PaymentWorkerDeps {
+  readonly sqs: SQSClient;
+  readonly queueUrl: string;
+  readonly orders: OrdersRepository;
+  readonly saga: SagaRepository;
+  readonly gateway: PaymentGateway;
+  readonly settings: WorkerSettings;
+  readonly log: Logger;
+  readonly now?: () => Date;
+}
+
+/**
+ * Payment step of the order saga. Consumes ORDER_CREATED, charges the customer with a stable
+ * idempotency key, then records the outcome in one transaction (see src/repositories/saga.ts).
+ * A message is deleted only after its outcome is committed (or found already committed).
+ */
+export class PaymentWorker {
+  private stopping = false;
+
+  constructor(private readonly deps: PaymentWorkerDeps) {}
+
+  stop(): void {
+    this.stopping = true;
+  }
+
+  /** Long-polls until stop(); the in-flight receive and its batch complete before returning. */
+  async run(): Promise<void> {
+    while (!this.stopping) {
+      try {
+        await this.pollOnce();
+      } catch (err) {
+        this.deps.log.error({ err }, 'receive failed; backing off');
+        await new Promise((r) => setTimeout(r, 1_000));
+      }
+    }
+    this.deps.log.info('worker stopped');
+  }
+
+  /** One receive + processing of the received batch. Returns the outcome per message. */
+  async pollOnce(waitTimeSeconds = this.deps.settings.waitTimeSeconds): Promise<MessageOutcome[]> {
+    const out = await this.deps.sqs.send(
+      new ReceiveMessageCommand({
+        QueueUrl: this.deps.queueUrl,
+        MaxNumberOfMessages: this.deps.settings.maxMessages,
+        WaitTimeSeconds: waitTimeSeconds,
+        VisibilityTimeout: this.deps.settings.visibilityTimeoutSeconds,
+        MessageSystemAttributeNames: ['ApproximateReceiveCount'],
+      }),
+    );
+    return Promise.all((out.Messages ?? []).map((m) => this.handleWithHeartbeat(m)));
+  }
+
+  private async handleWithHeartbeat(message: Message): Promise<MessageOutcome> {
+    const { visibilityTimeoutSeconds, maxProcessingSeconds } = this.deps.settings;
+    const started = Date.now();
+    // Extend visibility while work is in flight, at most up to maxProcessingSeconds, so a slow
+    // gateway call is not redelivered to another worker mid-flight, but a stuck one eventually is.
+    const heartbeat = setInterval(
+      () => {
+        if (Date.now() - started > maxProcessingSeconds * 1000) return clearInterval(heartbeat);
+        this.changeVisibility(message, visibilityTimeoutSeconds).catch(() => undefined);
+      },
+      Math.max(1, Math.floor(visibilityTimeoutSeconds / 2)) * 1000,
+    );
+    try {
+      return await this.handle(message);
+    } finally {
+      clearInterval(heartbeat);
+    }
+  }
+
+  async handle(message: Message): Promise<MessageOutcome> {
+    const receiveCount = Number(message.Attributes?.ApproximateReceiveCount ?? '1');
+    const parsed = parseMessageBody(message.Body);
+    if (!parsed.ok) {
+      this.deps.log.warn(
+        { messageId: message.MessageId, receiveCount, eventId: parsed.eventId, orderId: parsed.orderId, reason: parsed.reason },
+        'invalid message left for redrive to the DLQ',
+      );
+      return 'invalid';
+    }
+    const { event } = parsed;
+    const log = this.deps.log.child({ eventId: event.eventId, orderId: event.orderId, receiveCount });
+    const outcome = await this.process(event, receiveCount, log).catch((err: unknown) => {
+      log.error({ err }, 'event processing failed; message will be redelivered');
+      return 'failed' as const;
+    });
+    if (outcome === 'retry') {
+      await this.changeVisibility(message, this.deps.settings.retryDelaySeconds).catch((err: unknown) =>
+        log.warn({ err }, 'could not shorten visibility; redelivery after the full timeout'),
+      );
+    }
+    if (ACK.has(outcome)) await this.ack(message, log);
+    log.info({ outcome }, 'event handled');
+    return outcome;
+  }
+
+  private async process(event: OrderEventEnvelope, receiveCount: number, log: Logger): Promise<MessageOutcome> {
+    // 1. Duplicate delivery: never call the gateway or write again.
+    if ((await this.deps.saga.getProcessed(event.eventId)) !== undefined) return 'duplicate';
+
+    // 2. The persisted order is the source of truth for amount, customer and lines.
+    const order = await this.deps.orders.get(event.orderId, { consistent: true });
+    if (order === undefined) {
+      log.error({ reconcile: true }, 'event refers to a missing order');
+      return 'failed';
+    }
+    if (order.status !== 'INVENTORY_RESERVED') {
+      log.warn({ status: order.status }, 'order is not awaiting payment; acknowledging');
+      return 'stale';
+    }
+
+    // 3. Charge with a key stable per order: a retry after "charged but not recorded" replays.
+    let decision: SagaDecision;
+    try {
+      const result = await this.deps.gateway.charge({
+        idempotencyKey: paymentIdempotencyKey(order.orderId),
+        orderId: order.orderId,
+        customerId: order.customerId,
+        amountCents: order.totalAmountCents,
+        deliveryAttempt: receiveCount,
+      });
+      decision =
+        result.status === 'approved'
+          ? { outcome: 'PAID', paymentReference: result.reference }
+          : { outcome: 'CANCELLED', cancelReason: result.reason };
+    } catch (err) {
+      if (err instanceof TransientPaymentError) {
+        log.warn({ err: err.message }, 'transient payment failure; will retry');
+        return 'retry';
+      }
+      throw err;
+    }
+
+    // 4. Record the outcome atomically.
+    const step = {
+      order,
+      eventId: event.eventId,
+      eventType: event.eventType,
+      decision,
+      now: (this.deps.now?.() ?? new Date()).toISOString(),
+    };
+    try {
+      await this.deps.saga.apply(step);
+    } catch (err) {
+      if (err instanceof EventAlreadyProcessedError) return 'duplicate';
+      if (err instanceof OrderStateConflictError) {
+        log.warn('order changed state concurrently; acknowledging');
+        return 'stale';
+      }
+      if (err instanceof AmbiguousWriteError) {
+        // Delete only if we can see the outcome committed.
+        const processed = await this.deps.saga.getProcessed(event.eventId).catch(() => undefined);
+        if (processed !== undefined) return processed.outcome === 'PAID' ? 'paid' : 'cancelled';
+        log.warn({ err }, 'saga write outcome unknown; leaving the message for redelivery');
+        return 'failed';
+      }
+      if (err instanceof InventoryContentionError) {
+        log.warn({ err }, 'saga write contention; leaving the message for redelivery');
+        return 'failed';
+      }
+      throw err;
+    }
+    if (decision.outcome === 'PAID') {
+      log.info({ paymentReference: decision.paymentReference }, 'order paid');
+      return 'paid';
+    }
+    log.info({ cancelReason: decision.cancelReason }, 'payment declined; order cancelled and stock released');
+    return 'cancelled';
+  }
+
+  private async ack(message: Message, log: Logger): Promise<void> {
+    try {
+      await this.deps.sqs.send(
+        new DeleteMessageCommand({ QueueUrl: this.deps.queueUrl, ReceiptHandle: message.ReceiptHandle }),
+      );
+    } catch (err) {
+      // The outcome is committed; a redelivery is recognized as a duplicate.
+      log.warn({ err }, 'delete failed; the message will be redelivered and deduplicated');
+    }
+  }
+
+  private changeVisibility(message: Message, seconds: number) {
+    return this.deps.sqs.send(
+      new ChangeMessageVisibilityCommand({
+        QueueUrl: this.deps.queueUrl,
+        ReceiptHandle: message.ReceiptHandle,
+        VisibilityTimeout: seconds,
+      }),
+    );
+  }
+}

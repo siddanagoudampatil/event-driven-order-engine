@@ -4,7 +4,7 @@
  * the underlying cause is kept on `cause` for logging only.
  */
 
-export type WriteOperation = 'reserve' | 'release' | 'createOrder';
+export type WriteOperation = 'createOrder' | 'sagaPayment' | 'publishEvent';
 
 export abstract class DomainError extends Error {
   abstract readonly code: string;
@@ -74,7 +74,8 @@ export class AmountOverflowError extends DomainError {
 
 /**
  * The write was definitely NOT applied, because of contention or throttling (transaction conflict,
- * throttling, request limit). Safe for the client to retry. Maps to 503.
+ * transaction in progress, throttling) that outlasted the bounded retry budget. Safe for the
+ * client to retry. Maps to 503.
  */
 export class InventoryContentionError extends DomainError {
   readonly code = 'INVENTORY_CONTENTION';
@@ -128,16 +129,49 @@ export class InventoryLookupIncompleteError extends DomainError {
 }
 
 /**
- * The order request could not be completed and the reservation was handled as logged
- * (released, or retained for reconciliation). The HTTP layer returns a sanitized 500.
+ * The order request could not be confirmed. Order creation is one transaction, so nothing partial
+ * can be committed: either the attempt is known not to have committed ('not-committed'), or its
+ * outcome is still unknown after a strongly consistent read ('unknown', logged with
+ * `reconcile: true`). Inventory is never released on this path. The HTTP layer returns a
+ * sanitized 500.
  */
 export class OrderNotCreatedError extends DomainError {
   readonly code = 'ORDER_NOT_CREATED';
   constructor(
     readonly orderId: string,
-    readonly reservation: 'released' | 'retained-for-reconciliation',
+    readonly outcome: 'not-committed' | 'unknown',
     options?: { cause?: unknown },
   ) {
-    super(`Order ${orderId} was not created (reservation ${reservation})`, options);
+    super(`Order ${orderId} was not confirmed (outcome ${outcome})`, options);
+  }
+}
+
+/** `attribute_not_exists(orderId)` failed: this attempt wrote nothing, but an item has that id. */
+export class OrderAlreadyExistsError extends DomainError {
+  readonly code = 'ORDER_ALREADY_EXISTS';
+  constructor(
+    readonly orderId: string,
+    options?: { cause?: unknown },
+  ) {
+    super(`Order ${orderId} already exists`, options);
+  }
+}
+
+/**
+ * The idempotency-record Put failed its condition: another request holds this key and it has not
+ * expired. This attempt committed nothing. The service resolves it by reading the winning record.
+ */
+export class IdempotencyKeyConflictError extends DomainError {
+  readonly code = 'IDEMPOTENCY_KEY_CONFLICT';
+  constructor(options?: { cause?: unknown }) {
+    super('Idempotency key is held by another request', options);
+  }
+}
+
+/** The Idempotency-Key is active for a request with a different body. Maps to 422. */
+export class IdempotencyKeyReusedError extends DomainError {
+  readonly code = 'IDEMPOTENCY_KEY_REUSED';
+  constructor() {
+    super('Idempotency-Key was already used with a different request body');
   }
 }

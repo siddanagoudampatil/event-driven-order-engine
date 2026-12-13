@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
-import { AmbiguousWriteError, WriteRejectedError } from '../../src/errors';
-import type { OrdersRepository } from '../../src/repositories/orders';
-import type { Order } from '../../src/types';
+import { PutCommand } from '@aws-sdk/lib-dynamodb';
+import { AmbiguousWriteError } from '../../src/errors';
+import type { OrderCreationWriter } from '../../src/repositories/orderCreation';
 import { Harness, postOrder } from './harness';
 
 /** Unique product ids per test so assertions never depend on another test's writes. */
@@ -94,52 +94,100 @@ describe.skipIf(!inject('localstackReachable'))('orders API against LocalStack',
     expect(res.body).toEqual({ error: 'INTERNAL_ERROR', requestId: expect.any(String) });
   });
 
-  describe('order-write failures (fault injected in the orders repository; inventory is real)', () => {
-    const wrap = (create: (order: Order) => Promise<void>): OrdersRepository => ({
-      create,
-      get: (id, opts) => h.orders.get(id, opts),
-    });
+  it('accepts 97 distinct products with an Idempotency-Key: a 100-action transaction commits', async () => {
+    const products = Array.from({ length: 97 }, (_, i) => ({ productId: pid(`LIMIT-${i}`), stock: 2, priceCents: 10 }));
+    await h.seed(products);
+    const res = await postOrder(
+      base,
+      { customerId: 'c-limit', items: products.map((p) => ({ productId: p.productId, quantity: 1 })) },
+      { 'Idempotency-Key': `limit-${randomUUID()}` },
+    );
+    expect(res.status).toBe(201);
+    expect((res.body['items'] as unknown[]).length).toBe(97);
+    for (const p of products) expect(await h.readInventory(p.productId)).toMatchObject({ reserved: 1, available: 1 });
+    const outbox = (await h.scanAll(h.tables.outbox)).filter((r) => r['orderId'] === res.body['orderId']);
+    expect(outbox).toHaveLength(1);
+  });
 
-    it('definite failure: releases the reservation', async () => {
-      const p = pid('DEFINITE');
-      await h.seed([{ productId: p, stock: 5, priceCents: 100 }]);
-      const faulty = await h.startApp(
-        wrap(async (order) => {
-          throw new WriteRejectedError('createOrder', order.items.map((i) => i.productId), 'ValidationException');
+  describe('atomic creation: failures leave nothing partial (milestone 2 replaces compensation)', () => {
+    const outboxFor = async (orderId: string) =>
+      (await h.scanAll(h.tables.outbox)).filter((r) => r['orderId'] === orderId);
+
+    it('a cancelled transaction (orderId collision on the order Put) rolls back every reservation', async () => {
+      // Real DynamoDB cancellation, no mocks: an order already holds the id this request will use.
+      const a = pid('ROLLBACK-A');
+      const b = pid('ROLLBACK-B');
+      await h.seed([
+        { productId: a, stock: 5, priceCents: 100 },
+        { productId: b, stock: 5, priceCents: 100 },
+      ]);
+      const takenId = randomUUID();
+      await h.clients.doc.send(
+        new PutCommand({
+          TableName: h.tables.orders,
+          Item: {
+            orderId: takenId,
+            customerId: 'someone-else',
+            items: [{ productId: 'X', quantity: 1, unitPriceCents: 1 }],
+            totalAmountCents: 1,
+            status: 'INVENTORY_RESERVED',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            updatedAt: '2026-01-01T00:00:00.000Z',
+          },
         }),
       );
-      const res = await postOrder(faulty, { customerId: 'c5', items: [{ productId: p, quantity: 2 }] });
-      expect(res.status).toBe(500);
-      expect(await h.readInventory(p)).toMatchObject({ stock: 5, reserved: 0, available: 5 });
-    });
-
-    it('ambiguous failure with no stored order: keeps the reservation for reconciliation', async () => {
-      const p = pid('AMBIG');
-      await h.seed([{ productId: p, stock: 5, priceCents: 100 }]);
-      const faulty = await h.startApp(
-        wrap(async (order) => {
-          throw new AmbiguousWriteError('createOrder', order.items.map((i) => i.productId));
-        }),
-      );
-      const res = await postOrder(faulty, { customerId: 'c6', items: [{ productId: p, quantity: 2 }] });
+      let calls = 0;
+      const app = await h.startApp({ newId: () => (calls++ === 0 ? takenId : randomUUID()) });
+      const res = await postOrder(app, {
+        customerId: 'c5',
+        items: [
+          { productId: a, quantity: 2 },
+          { productId: b, quantity: 3 },
+        ],
+      });
       expect(res.status).toBe(500);
       expect(res.body).toEqual({ error: 'INTERNAL_ERROR', requestId: expect.any(String) });
-      expect(await h.readInventory(p)).toMatchObject({ stock: 5, reserved: 2, available: 3 });
+      // The guarded inventory updates were in the same transaction: none of them committed.
+      expect(await h.readInventory(a)).toMatchObject({ stock: 5, reserved: 0, available: 5 });
+      expect(await h.readInventory(b)).toMatchObject({ stock: 5, reserved: 0, available: 5 });
+      expect((await h.orders.get(takenId, { consistent: true }))?.customerId).toBe('someone-else');
+      expect(await outboxFor(takenId)).toHaveLength(0);
     });
 
-    it('ambiguous failure where the write actually committed: consistent read confirms it -> 201', async () => {
+    it('ambiguous outcome that never committed: 500, nothing written, nothing to release', async () => {
+      const p = pid('AMBIG');
+      await h.seed([{ productId: p, stock: 5, priceCents: 100 }]);
+      let orderId = '';
+      const writer: OrderCreationWriter = {
+        create: async (attempt) => {
+          orderId = attempt.order.orderId;
+          throw new AmbiguousWriteError('createOrder', [p]); // request lost before reaching DynamoDB
+        },
+      };
+      const app = await h.startApp({ writer });
+      const res = await postOrder(app, { customerId: 'c6', items: [{ productId: p, quantity: 2 }] });
+      expect(res.status).toBe(500);
+      expect(res.body).toEqual({ error: 'INTERNAL_ERROR', requestId: expect.any(String) });
+      expect(await h.readInventory(p)).toMatchObject({ stock: 5, reserved: 0, available: 5 });
+      expect(await h.orders.get(orderId, { consistent: true })).toBeUndefined();
+      expect(await outboxFor(orderId)).toHaveLength(0);
+    });
+
+    it('ambiguous outcome that did commit: a consistent read confirms it -> 201', async () => {
       const p = pid('COMMITTED');
       await h.seed([{ productId: p, stock: 5, priceCents: 100 }]);
-      const faulty = await h.startApp(
-        wrap(async (order) => {
-          await h.orders.create(order); // the write lands...
+      const writer: OrderCreationWriter = {
+        create: async (attempt) => {
+          await h.writer.create(attempt); // the transaction lands...
           throw new AmbiguousWriteError('createOrder', [p]); // ...but the response is "lost"
-        }),
-      );
-      const res = await postOrder(faulty, { customerId: 'c7', items: [{ productId: p, quantity: 1 }] });
+        },
+      };
+      const app = await h.startApp({ writer });
+      const res = await postOrder(app, { customerId: 'c7', items: [{ productId: p, quantity: 1 }] });
       expect(res.status).toBe(201);
       expect(await h.orders.get(String(res.body['orderId']), { consistent: true })).toEqual(res.body);
       expect(await h.readInventory(p)).toMatchObject({ stock: 5, reserved: 1, available: 4 });
+      expect(await outboxFor(String(res.body['orderId']))).toHaveLength(1);
     });
   });
 });

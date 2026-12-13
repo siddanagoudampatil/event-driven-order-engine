@@ -6,68 +6,302 @@ import {
   DeleteTableCommand,
   DynamoDBClient,
   waitUntilTableExists,
+  type CreateTableCommandInput,
 } from '@aws-sdk/client-dynamodb';
-import { PutCommand } from '@aws-sdk/lib-dynamodb';
+import {
+  CreateQueueCommand,
+  DeleteQueueCommand,
+  GetQueueAttributesCommand,
+  PurgeQueueCommand,
+  ReceiveMessageCommand,
+  SendMessageCommand,
+  type Message,
+  type SQSClient,
+} from '@aws-sdk/client-sqs';
+import { PutCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
 import { createApp } from '../../src/app';
-import { buildDynamoClientConfig, createDynamoClients, type DynamoClients } from '../../src/aws/clients';
-import { loadConfig, type AppConfig } from '../../src/config';
-import { NoopOrderEventsPublisher } from '../../src/events/publisher';
+import {
+  buildDynamoClientConfig,
+  createDynamoClients,
+  createSqsClient,
+  type DynamoClients,
+} from '../../src/aws/clients';
+import { SimulatedPaymentGateway, type PaymentGateway } from '../../src/payments/paymentGateway';
+import { OutboxRelay, SqsMessageSender, type OutboxRelayDeps } from '../../src/relay/outboxRelay';
+import { DynamoSagaRepository, type SagaRepository } from '../../src/repositories/saga';
+import { PaymentWorker, type MessageOutcome } from '../../src/worker/paymentWorker';
+import { loadConfig, type AppConfig, type WorkerSettings } from '../../src/config';
 import { createLogger, type Logger } from '../../src/logger';
+import { DynamoIdempotencyRepository } from '../../src/repositories/idempotency';
 import { DynamoInventoryRepository } from '../../src/repositories/inventory';
-import { DynamoOrdersRepository, type OrdersRepository } from '../../src/repositories/orders';
+import {
+  DynamoOrderCreationWriter,
+  type OrderCreationTables,
+  type OrderCreationWriter,
+} from '../../src/repositories/orderCreation';
+import { DynamoOrdersRepository } from '../../src/repositories/orders';
 import type { Inventory } from '../../src/types';
 import { seedInventory, type SeedProduct } from '../../scripts/seedData';
 
+export interface StartAppOptions {
+  /** Wrap or replace the transaction writer to inject faults. */
+  readonly writer?: OrderCreationWriter;
+  readonly logger?: Logger;
+  readonly newId?: () => string;
+  readonly now?: () => Date;
+}
+
 /**
- * Isolated LocalStack resources for one test file: fresh Inventory/Orders tables with a unique
- * suffix, so tests never touch the tables `npm run seed` / `npm run dev` use, and are dropped after.
+ * Isolated LocalStack resources for one test file: fresh tables with a unique suffix, so tests
+ * never touch the tables `npm run seed` / `npm run dev` use, and are dropped after.
  */
 export class Harness {
   readonly config: AppConfig;
   readonly clients: DynamoClients;
+  readonly tables: OrderCreationTables;
   readonly inventoryTable: string;
   readonly ordersTable: string;
   readonly inventory: DynamoInventoryRepository;
   readonly orders: DynamoOrdersRepository;
-  private readonly admin: DynamoDBClient;
+  readonly idempotency: DynamoIdempotencyRepository;
+  readonly writer: DynamoOrderCreationWriter;
+  readonly processedEventsTable: string;
+  readonly saga: DynamoSagaRepository;
+  readonly sqs: SQSClient;
+  readonly queueName: string;
+  readonly dlqName: string;
+  queueUrl = '';
+  dlqUrl = '';
+  protected readonly admin: DynamoDBClient;
   private readonly servers: Server[] = [];
   private readonly stats = new Map<string, ServerStats>();
+  protected readonly suffix: string;
 
   constructor(label: string) {
-    const suffix = `${label}-${randomUUID().slice(0, 8)}`;
-    this.inventoryTable = `it-Inventory-${suffix}`;
-    this.ordersTable = `it-Orders-${suffix}`;
-    this.config = { ...loadConfig(), inventoryTable: this.inventoryTable, ordersTable: this.ordersTable };
+    this.suffix = `${label}-${randomUUID().slice(0, 8)}`;
+    this.tables = {
+      inventory: `it-Inventory-${this.suffix}`,
+      orders: `it-Orders-${this.suffix}`,
+      outbox: `it-Outbox-${this.suffix}`,
+      idempotency: `it-IdempotencyKeys-${this.suffix}`,
+    };
+    this.processedEventsTable = `it-ProcessedEvents-${this.suffix}`;
+    this.queueName = `it-events-${this.suffix}`;
+    this.dlqName = `it-dlq-${this.suffix}`;
+    this.inventoryTable = this.tables.inventory;
+    this.ordersTable = this.tables.orders;
+    this.config = {
+      ...loadConfig(),
+      inventoryTable: this.tables.inventory,
+      ordersTable: this.tables.orders,
+      outboxTable: this.tables.outbox,
+      idempotencyTable: this.tables.idempotency,
+      processedEventsTable: this.processedEventsTable,
+      orderEventsQueue: this.queueName,
+      orderEventsDlq: this.dlqName,
+      // Fast retries in tests; production defaults live in src/config.ts.
+      worker: { ...loadConfig().worker, waitTimeSeconds: 1, visibilityTimeoutSeconds: 5, retryDelaySeconds: 0 },
+    };
     this.clients = createDynamoClients(this.config);
     this.admin = new DynamoDBClient(buildDynamoClientConfig(this.config));
-    this.inventory = new DynamoInventoryRepository(this.clients, this.inventoryTable);
-    this.orders = new DynamoOrdersRepository(this.clients, this.ordersTable);
+    this.inventory = new DynamoInventoryRepository(this.clients, this.tables.inventory);
+    this.orders = new DynamoOrdersRepository(this.clients, this.tables.orders);
+    this.idempotency = new DynamoIdempotencyRepository(this.clients, this.tables.idempotency);
+    this.sqs = createSqsClient(this.config);
+    this.saga = new DynamoSagaRepository(
+      this.clients,
+      { inventory: this.tables.inventory, orders: this.tables.orders, processedEvents: this.processedEventsTable },
+      this.config.txRetry,
+    );
+    this.writer = new DynamoOrderCreationWriter(this.clients, this.tables, this.config.txRetry, (id) =>
+      this.inventory.getRawItem(id),
+    );
+  }
+
+  /** Table definitions mirror scripts/localstack-init.sh. */
+  protected tableDefinitions(): CreateTableCommandInput[] {
+    const simple = (TableName: string, key: string): CreateTableCommandInput => ({
+      TableName,
+      AttributeDefinitions: [{ AttributeName: key, AttributeType: 'S' }],
+      KeySchema: [{ AttributeName: key, KeyType: 'HASH' }],
+      BillingMode: 'PAY_PER_REQUEST',
+    });
+    return [
+      simple(this.tables.inventory, 'productId'),
+      simple(this.tables.orders, 'orderId'),
+      simple(this.tables.idempotency, 'keyHash'),
+      simple(this.processedEventsTable, 'eventId'),
+      {
+        TableName: this.tables.outbox,
+        AttributeDefinitions: [
+          { AttributeName: 'eventId', AttributeType: 'S' },
+          { AttributeName: 'pendingShard', AttributeType: 'S' },
+          { AttributeName: 'occurredAt', AttributeType: 'S' },
+        ],
+        KeySchema: [{ AttributeName: 'eventId', KeyType: 'HASH' }],
+        GlobalSecondaryIndexes: [
+          {
+            IndexName: 'PendingByShard',
+            KeySchema: [
+              { AttributeName: 'pendingShard', KeyType: 'HASH' },
+              { AttributeName: 'occurredAt', KeyType: 'RANGE' },
+            ],
+            Projection: { ProjectionType: 'ALL' },
+          },
+        ],
+        BillingMode: 'PAY_PER_REQUEST',
+      },
+    ];
   }
 
   async createTables(): Promise<void> {
-    for (const [TableName, key] of [
-      [this.inventoryTable, 'productId'],
-      [this.ordersTable, 'orderId'],
-    ] as const) {
-      await this.admin.send(
-        new CreateTableCommand({
-          TableName,
-          AttributeDefinitions: [{ AttributeName: key, AttributeType: 'S' }],
-          KeySchema: [{ AttributeName: key, KeyType: 'HASH' }],
-          BillingMode: 'PAY_PER_REQUEST',
-        }),
-      );
-      await waitUntilTableExists({ client: this.admin, maxWaitTime: 30 }, { TableName });
+    for (const def of this.tableDefinitions()) {
+      await this.admin.send(new CreateTableCommand(def));
+      await waitUntilTableExists({ client: this.admin, maxWaitTime: 30 }, { TableName: def.TableName });
     }
   }
 
   async destroy(): Promise<void> {
     await Promise.all(this.servers.map((s) => new Promise<void>((resolve) => s.close(() => resolve()))));
-    for (const TableName of [this.inventoryTable, this.ordersTable]) {
-      await this.admin.send(new DeleteTableCommand({ TableName })).catch(() => undefined);
+    for (const def of this.tableDefinitions()) {
+      await this.admin.send(new DeleteTableCommand({ TableName: def.TableName })).catch(() => undefined);
+    }
+    for (const QueueUrl of [this.queueUrl, this.dlqUrl]) {
+      if (QueueUrl !== '') await this.sqs.send(new DeleteQueueCommand({ QueueUrl })).catch(() => undefined);
     }
     this.admin.destroy();
     this.clients.destroy();
+    this.sqs.destroy();
+  }
+
+  /**
+   * Per-test main queue + DLQ, mirroring scripts/localstack-init.sh but with a short visibility
+   * timeout so redelivery and redrive happen within a test.
+   */
+  async createQueues(options: { visibilityTimeoutSeconds?: number; maxReceiveCount?: number } = {}): Promise<void> {
+    const dlq = await this.sqs.send(new CreateQueueCommand({ QueueName: this.dlqName }));
+    this.dlqUrl = dlq.QueueUrl ?? '';
+    const attrs = await this.sqs.send(
+      new GetQueueAttributesCommand({ QueueUrl: this.dlqUrl, AttributeNames: ['QueueArn'] }),
+    );
+    const main = await this.sqs.send(
+      new CreateQueueCommand({
+        QueueName: this.queueName,
+        Attributes: {
+          VisibilityTimeout: String(options.visibilityTimeoutSeconds ?? 5),
+          RedrivePolicy: JSON.stringify({
+            deadLetterTargetArn: attrs.Attributes?.['QueueArn'],
+            maxReceiveCount: String(options.maxReceiveCount ?? 5),
+          }),
+        },
+      }),
+    );
+    this.queueUrl = main.QueueUrl ?? '';
+  }
+
+  async purgeQueues(): Promise<void> {
+    for (const QueueUrl of [this.queueUrl, this.dlqUrl]) await this.sqs.send(new PurgeQueueCommand({ QueueUrl }));
+  }
+
+  makeRelay(overrides: Partial<OutboxRelayDeps> = {}): OutboxRelay {
+    return new OutboxRelay({
+      doc: this.clients.doc,
+      outboxTable: this.tables.outbox,
+      shards: this.config.outboxPendingShards,
+      sender: new SqsMessageSender(this.sqs, this.queueUrl),
+      log: createLogger(testLogLevel()),
+      pageSize: this.config.relay.pageSize,
+      ...overrides,
+    });
+  }
+
+  makeWorker(
+    options: { gateway?: PaymentGateway; saga?: SagaRepository; logger?: Logger; settings?: Partial<WorkerSettings> } = {},
+  ): PaymentWorker {
+    return new PaymentWorker({
+      sqs: this.sqs,
+      queueUrl: this.queueUrl,
+      orders: this.orders,
+      saga: options.saga ?? this.saga,
+      gateway: options.gateway ?? new SimulatedPaymentGateway(this.config.paymentDeclineAboveCents),
+      settings: { ...this.config.worker, ...options.settings },
+      log: options.logger ?? createLogger(testLogLevel()),
+    });
+  }
+
+  /** Runs the relay until a pass publishes nothing. */
+  async drainRelay(relay: OutboxRelay = this.makeRelay()): Promise<number> {
+    let total = 0;
+    for (;;) {
+      const r = await relay.runOnce();
+      total += r.published;
+      if (r.published === 0 && r.failed === 0) return total;
+    }
+  }
+
+  /**
+   * Polls until `emptyPolls` consecutive receives return nothing (each waits up to 1 s), or the
+   * deadline passes. Returns every outcome observed.
+   */
+  async drainWorker(worker: PaymentWorker, options: { emptyPolls?: number; timeoutMs?: number } = {}) {
+    const outcomes: MessageOutcome[] = [];
+    const deadline = Date.now() + (options.timeoutMs ?? 30_000);
+    let empty = 0;
+    while (empty < (options.emptyPolls ?? 2) && Date.now() < deadline) {
+      const batch = await worker.pollOnce(1);
+      outcomes.push(...batch);
+      empty = batch.length === 0 ? empty + 1 : 0;
+    }
+    return outcomes;
+  }
+
+  async sendRaw(body: string): Promise<void> {
+    await this.sqs.send(new SendMessageCommand({ QueueUrl: this.queueUrl, MessageBody: body }));
+  }
+
+  /** Receives (without deleting) whatever is visible on a queue, for assertions. */
+  async peekAll(queueUrl: string, polls = 3): Promise<Message[]> {
+    const seen = new Map<string, Message>();
+    for (let i = 0; i < polls; i++) {
+      const out = await this.sqs.send(
+        new ReceiveMessageCommand({
+          QueueUrl: queueUrl,
+          MaxNumberOfMessages: 10,
+          WaitTimeSeconds: 1,
+          VisibilityTimeout: 30,
+          MessageSystemAttributeNames: ['ApproximateReceiveCount'],
+        }),
+      );
+      for (const m of out.Messages ?? []) seen.set(m.MessageId ?? '', m);
+    }
+    return [...seen.values()];
+  }
+
+  async queueDepth(queueUrl: string): Promise<{ visible: number; inFlight: number }> {
+    const out = await this.sqs.send(
+      new GetQueueAttributesCommand({
+        QueueUrl: queueUrl,
+        AttributeNames: ['ApproximateNumberOfMessages', 'ApproximateNumberOfMessagesNotVisible'],
+      }),
+    );
+    return {
+      visible: Number(out.Attributes?.['ApproximateNumberOfMessages'] ?? 0),
+      inFlight: Number(out.Attributes?.['ApproximateNumberOfMessagesNotVisible'] ?? 0),
+    };
+  }
+
+  /** Full consistent scan of one of this harness's tables (test assertions only). */
+  async scanAll(tableName: string): Promise<Array<Record<string, unknown>>> {
+    const items: Array<Record<string, unknown>> = [];
+    let ExclusiveStartKey: Record<string, unknown> | undefined;
+    do {
+      const out = await this.clients.doc.send(
+        new ScanCommand({ TableName: tableName, ConsistentRead: true, ExclusiveStartKey }),
+      );
+      items.push(...(out.Items ?? []));
+      ExclusiveStartKey = out.LastEvaluatedKey;
+    } while (ExclusiveStartKey !== undefined);
+    return items;
   }
 
   seed(products: readonly SeedProduct[]): Promise<Inventory[]> {
@@ -84,14 +318,19 @@ export class Harness {
     return this.inventory.getItem(productId);
   }
 
-  /** Starts the real Express app on an ephemeral port. `orders` can be wrapped to inject faults. */
-  async startApp(orders: OrdersRepository = this.orders, logger?: Logger): Promise<string> {
+  /** Starts the real Express app on an ephemeral port, wired to this harness's tables. */
+  async startApp(options: StartAppOptions = {}): Promise<string> {
     const app = createApp({
       inventory: this.inventory,
-      orders,
-      publisher: new NoopOrderEventsPublisher(),
+      orders: this.orders,
+      idempotency: this.idempotency,
+      writer: options.writer ?? this.writer,
+      outboxPendingShards: this.config.outboxPendingShards,
+      idempotencyTtlSeconds: this.config.idempotencyTtlSeconds,
       // Set TEST_LOG_LEVEL=info (or debug) to see the app's structured logs during a run.
-      logger: logger ?? createLogger(testLogLevel()),
+      logger: options.logger ?? createLogger(testLogLevel()),
+      ...(options.newId !== undefined ? { newId: options.newId } : {}),
+      ...(options.now !== undefined ? { now: options.now } : {}),
     });
     const server = app.listen(0, '127.0.0.1');
     this.servers.push(server);
@@ -153,6 +392,7 @@ export async function burstPostOrders(
   base: string,
   bodies: readonly unknown[],
   connectBatchSize = 50,
+  headers: Record<string, string> = {},
 ): Promise<PromiseSettledResult<BurstResult>[]> {
   const { hostname, port } = new URL(base);
   const stats = h.serverStats(base);
@@ -184,11 +424,19 @@ export async function burstPostOrders(
     throw err;
   }
 
-  const pending = sockets.map((socket, i) => rawPost(socket, hostname, '/orders', JSON.stringify(bodies[i])));
+  const pending = sockets.map((socket, i) =>
+    rawPost(socket, hostname, '/orders', JSON.stringify(bodies[i]), headers),
+  );
   return Promise.allSettled(pending);
 }
 
-function rawPost(socket: Socket, host: string, path: string, json: string): Promise<BurstResult> {
+function rawPost(
+  socket: Socket,
+  host: string,
+  path: string,
+  json: string,
+  headers: Record<string, string>,
+): Promise<BurstResult> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     socket.on('data', (c: Buffer) => chunks.push(c));
@@ -212,8 +460,11 @@ function rawPost(socket: Socket, host: string, path: string, json: string): Prom
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+    const extra = Object.entries(headers)
+      .map(([k, v]) => `${k}: ${v}\r\n`)
+      .join('');
     socket.write(
-      `POST ${path} HTTP/1.1\r\nHost: ${host}\r\nContent-Type: application/json\r\n` +
+      `POST ${path} HTTP/1.1\r\nHost: ${host}\r\nContent-Type: application/json\r\n${extra}` +
         `Content-Length: ${Buffer.byteLength(json)}\r\nConnection: close\r\n\r\n${json}`,
     );
   });
@@ -239,10 +490,11 @@ function testLogLevel(): (typeof LEVELS)[number] {
 export async function postOrder(
   base: string,
   body: unknown,
+  headers: Record<string, string> = {},
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const res = await fetch(`${base}/orders`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...headers },
     body: JSON.stringify(body),
   });
   return { status: res.status, body: (await res.json()) as Record<string, unknown> };

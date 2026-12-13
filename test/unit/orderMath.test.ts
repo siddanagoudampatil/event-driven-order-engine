@@ -27,10 +27,11 @@ describe('aggregateLines', () => {
 });
 
 describe('assertWithinTransactionLimit', () => {
-  it('allows 100 distinct products and rejects 101', () => {
+  // Milestone 2: 97 = 100 transaction actions - order Put - outbox Put - idempotency Put.
+  it('allows 97 distinct products and rejects 98', () => {
     const lines = (n: number) => Array.from({ length: n }, (_, i) => ({ productId: `P${i}`, quantity: 1 }));
-    expect(() => assertWithinTransactionLimit(lines(100))).not.toThrow();
-    expect(() => assertWithinTransactionLimit(lines(101))).toThrow(TooManyItemsError);
+    expect(() => assertWithinTransactionLimit(lines(97))).not.toThrow();
+    expect(() => assertWithinTransactionLimit(lines(98))).toThrow(TooManyItemsError);
   });
 });
 
