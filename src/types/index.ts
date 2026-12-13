@@ -1,5 +1,22 @@
 import { z } from 'zod';
 
+/**
+ * Upper bound on distinct products in one order. DynamoDB TransactWriteItems accepts at most
+ * 100 actions, and a multi-product reservation uses one action per distinct product.
+ */
+export const MAX_DISTINCT_PRODUCTS_PER_ORDER = 100;
+
+/** A non-negative integer that JavaScript can represent exactly (money in cents, counters). */
+const safeNonNegativeInt = (label: string) =>
+  z
+    .number({ invalid_type_error: `${label} must be a number` })
+    .int(`${label} must be an integer`)
+    .nonnegative(`${label} cannot be negative`)
+    .max(Number.MAX_SAFE_INTEGER, `${label} exceeds the maximum safe integer`);
+
+const safePositiveInt = (label: string) =>
+  safeNonNegativeInt(label).min(1, `${label} must be an integer greater than zero`);
+
 export const OrderStatusSchema = z.enum([
   'PENDING',
   'INVENTORY_RESERVED',
@@ -10,74 +27,83 @@ export const OrderStatusSchema = z.enum([
 ]);
 export type OrderStatus = z.infer<typeof OrderStatusSchema>;
 
-export const OrderItemSchema = z.object({
-  productId: z.string().min(1, 'Product identifier is required'),
-  quantity: z.number().int().positive('Quantity must be an integer greater than zero'),
-  unitPrice: z.number().positive('Unit price must be greater than zero'),
-});
+export const OrderItemSchema = z
+  .object({
+    productId: z.string().min(1, 'Product identifier is required'),
+    quantity: safePositiveInt('Quantity'),
+    unitPriceCents: safePositiveInt('Unit price (cents)'),
+  })
+  .strict();
 export type OrderItem = z.infer<typeof OrderItemSchema>;
 
 /**
- * Architectural Note: Persisted order entity in DynamoDB.
- * Partition Key: orderId (String, e.g. UUIDv4 / ULID) ensures uniform hash distribution across storage nodes.
- * Timestamps are stored as ISO 8601 UTC strings to preserve lexicographical sortability without DynamoDB native date types.
+ * Persisted order entity in DynamoDB (partition key: orderId, a server-generated UUID).
+ * Timestamps are ISO 8601 UTC strings. Money is stored as integer cents to avoid
+ * floating-point rounding.
  */
-export const OrderSchema = z.object({
-  orderId: z.string().min(1),
-  customerId: z.string().min(1),
-  items: z.array(OrderItemSchema).min(1, 'Order must contain at least one line item'),
-  totalAmount: z.number().positive('Total amount must be greater than zero'),
-  status: OrderStatusSchema,
-  createdAt: z.string().datetime({ message: 'Must be ISO 8601 UTC timestamp' }),
-  updatedAt: z.string().datetime({ message: 'Must be ISO 8601 UTC timestamp' }),
-  idempotencyKey: z.string().min(1).optional(),
-});
+export const OrderSchema = z
+  .object({
+    orderId: z.string().uuid(),
+    customerId: z.string().min(1),
+    items: z.array(OrderItemSchema).min(1, 'Order must contain at least one line item'),
+    totalAmountCents: safePositiveInt('Total amount (cents)'),
+    status: OrderStatusSchema,
+    createdAt: z.string().datetime({ message: 'Must be ISO 8601 UTC timestamp' }),
+    updatedAt: z.string().datetime({ message: 'Must be ISO 8601 UTC timestamp' }),
+  })
+  .strict();
 export type Order = z.infer<typeof OrderSchema>;
 
 /**
- * Architectural Note: Ingress payload for order creation.
- * Server retains full control over orderId, status transitions, pricing calculations, and timestamps
- * to prevent client tampering and race-condition pricing manipulation.
+ * Ingress payload for order creation. Both levels are strict: any field the server owns
+ * (orderId, status, prices, totals, timestamps) is rejected with 400 instead of silently ignored.
+ * Duplicate productIds are allowed here and aggregated before reservation.
  */
-export const CreateOrderItemInputSchema = z.object({
-  productId: z.string().min(1, 'Product identifier is required'),
-  quantity: z.number().int().positive('Quantity must be an integer greater than zero'),
-});
+export const CreateOrderItemInputSchema = z
+  .object({
+    productId: z.string().min(1, 'Product identifier is required').max(256),
+    quantity: safePositiveInt('Quantity'),
+  })
+  .strict();
 export type CreateOrderItemInput = z.infer<typeof CreateOrderItemInputSchema>;
 
-export const CreateOrderInputSchema = z.object({
-  customerId: z.string().min(1, 'Customer identifier is required'),
-  items: z.array(CreateOrderItemInputSchema).min(1, 'At least one item is required'),
-  idempotencyKey: z.string().min(1).optional(),
-});
+export const CreateOrderInputSchema = z
+  .object({
+    customerId: z.string().min(1, 'Customer identifier is required').max(256),
+    items: z
+      .array(CreateOrderItemInputSchema)
+      .min(1, 'At least one item is required')
+      .max(MAX_DISTINCT_PRODUCTS_PER_ORDER, `At most ${MAX_DISTINCT_PRODUCTS_PER_ORDER} line items are allowed`),
+  })
+  .strict();
 export type CreateOrderInput = z.infer<typeof CreateOrderInputSchema>;
 
 /**
- * Architectural Note: Persisted inventory entity in DynamoDB.
- * Partition Key: productId (String).
- * The `version` attribute supports optimistic locking via DynamoDB Conditional Expressions
- * (attribute_not_exists(version) OR version = :currentVersion) to eliminate oversell anomalies under high concurrency.
+ * Persisted inventory entity in DynamoDB (partition key: productId).
+ *
+ * Invariant, preserved by every reservation and release:
+ *   available + reserved = stock,  available >= 0,  reserved >= 0
+ *
+ * Reservations move units from `available` to `reserved` with a single guarded update
+ * (`available >= :q`), so the check and the write happen atomically inside DynamoDB.
  */
-export const InventorySchema = z.object({
-  productId: z.string().min(1),
-  stock: z.number().int().nonnegative('Stock level cannot be negative'),
-  reserved: z.number().int().nonnegative('Reserved units cannot be negative'),
-  price: z.number().positive('Price must be greater than zero'),
-  version: z.number().int().nonnegative().optional(),
-  updatedAt: z.string().datetime({ message: 'Must be ISO 8601 UTC timestamp' }),
-});
+export const InventorySchema = z
+  .object({
+    productId: z.string().min(1),
+    stock: safeNonNegativeInt('Stock'),
+    reserved: safeNonNegativeInt('Reserved units'),
+    available: safeNonNegativeInt('Available units'),
+    priceCents: safePositiveInt('Price (cents)'),
+    updatedAt: z.string().datetime({ message: 'Must be ISO 8601 UTC timestamp' }),
+  })
+  .refine((inv) => inv.available + inv.reserved === inv.stock, {
+    message: 'Inventory invariant violated: available + reserved must equal stock',
+  });
 export type Inventory = z.infer<typeof InventorySchema>;
 
-export const UpdateInventoryInputSchema = z.object({
-  productId: z.string().min(1),
-  stockDelta: z.number().int(),
-  reason: z.enum(['RESTOCK', 'ORDER_RESERVED', 'ORDER_RELEASED', 'ADJUSTMENT']),
-});
-export type UpdateInventoryInput = z.infer<typeof UpdateInventoryInputSchema>;
-
 /**
- * Architectural Note: Contract for event payloads traversing SQS (order-events-queue).
- * Strict envelopes ensure consumer decoupling and enable safe message replay/dead-lettering.
+ * Contract for event payloads traversing SQS (order-events-queue). Not published yet:
+ * see OrderEventsPublisher for the milestone 2 integration point.
  */
 export const OrderEventTypeSchema = z.enum([
   'ORDER_CREATED',
