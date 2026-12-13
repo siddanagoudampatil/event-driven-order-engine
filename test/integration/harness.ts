@@ -8,10 +8,29 @@ import {
   waitUntilTableExists,
   type CreateTableCommandInput,
 } from '@aws-sdk/client-dynamodb';
+import {
+  CreateQueueCommand,
+  DeleteQueueCommand,
+  GetQueueAttributesCommand,
+  PurgeQueueCommand,
+  ReceiveMessageCommand,
+  SendMessageCommand,
+  type Message,
+  type SQSClient,
+} from '@aws-sdk/client-sqs';
 import { PutCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
 import { createApp } from '../../src/app';
-import { buildDynamoClientConfig, createDynamoClients, type DynamoClients } from '../../src/aws/clients';
-import { loadConfig, type AppConfig } from '../../src/config';
+import {
+  buildDynamoClientConfig,
+  createDynamoClients,
+  createSqsClient,
+  type DynamoClients,
+} from '../../src/aws/clients';
+import { SimulatedPaymentGateway, type PaymentGateway } from '../../src/payments/paymentGateway';
+import { OutboxRelay, SqsMessageSender, type OutboxRelayDeps } from '../../src/relay/outboxRelay';
+import { DynamoSagaRepository, type SagaRepository } from '../../src/repositories/saga';
+import { PaymentWorker, type MessageOutcome } from '../../src/worker/paymentWorker';
+import { loadConfig, type AppConfig, type WorkerSettings } from '../../src/config';
 import { createLogger, type Logger } from '../../src/logger';
 import { DynamoIdempotencyRepository } from '../../src/repositories/idempotency';
 import { DynamoInventoryRepository } from '../../src/repositories/inventory';
@@ -46,6 +65,13 @@ export class Harness {
   readonly orders: DynamoOrdersRepository;
   readonly idempotency: DynamoIdempotencyRepository;
   readonly writer: DynamoOrderCreationWriter;
+  readonly processedEventsTable: string;
+  readonly saga: DynamoSagaRepository;
+  readonly sqs: SQSClient;
+  readonly queueName: string;
+  readonly dlqName: string;
+  queueUrl = '';
+  dlqUrl = '';
   protected readonly admin: DynamoDBClient;
   private readonly servers: Server[] = [];
   private readonly stats = new Map<string, ServerStats>();
@@ -59,6 +85,9 @@ export class Harness {
       outbox: `it-Outbox-${this.suffix}`,
       idempotency: `it-IdempotencyKeys-${this.suffix}`,
     };
+    this.processedEventsTable = `it-ProcessedEvents-${this.suffix}`;
+    this.queueName = `it-events-${this.suffix}`;
+    this.dlqName = `it-dlq-${this.suffix}`;
     this.inventoryTable = this.tables.inventory;
     this.ordersTable = this.tables.orders;
     this.config = {
@@ -67,12 +96,23 @@ export class Harness {
       ordersTable: this.tables.orders,
       outboxTable: this.tables.outbox,
       idempotencyTable: this.tables.idempotency,
+      processedEventsTable: this.processedEventsTable,
+      orderEventsQueue: this.queueName,
+      orderEventsDlq: this.dlqName,
+      // Fast retries in tests; production defaults live in src/config.ts.
+      worker: { ...loadConfig().worker, waitTimeSeconds: 1, visibilityTimeoutSeconds: 5, retryDelaySeconds: 0 },
     };
     this.clients = createDynamoClients(this.config);
     this.admin = new DynamoDBClient(buildDynamoClientConfig(this.config));
     this.inventory = new DynamoInventoryRepository(this.clients, this.tables.inventory);
     this.orders = new DynamoOrdersRepository(this.clients, this.tables.orders);
     this.idempotency = new DynamoIdempotencyRepository(this.clients, this.tables.idempotency);
+    this.sqs = createSqsClient(this.config);
+    this.saga = new DynamoSagaRepository(
+      this.clients,
+      { inventory: this.tables.inventory, orders: this.tables.orders, processedEvents: this.processedEventsTable },
+      this.config.txRetry,
+    );
     this.writer = new DynamoOrderCreationWriter(this.clients, this.tables, this.config.txRetry, (id) =>
       this.inventory.getRawItem(id),
     );
@@ -90,6 +130,7 @@ export class Harness {
       simple(this.tables.inventory, 'productId'),
       simple(this.tables.orders, 'orderId'),
       simple(this.tables.idempotency, 'keyHash'),
+      simple(this.processedEventsTable, 'eventId'),
       {
         TableName: this.tables.outbox,
         AttributeDefinitions: [
@@ -125,8 +166,128 @@ export class Harness {
     for (const def of this.tableDefinitions()) {
       await this.admin.send(new DeleteTableCommand({ TableName: def.TableName })).catch(() => undefined);
     }
+    for (const QueueUrl of [this.queueUrl, this.dlqUrl]) {
+      if (QueueUrl !== '') await this.sqs.send(new DeleteQueueCommand({ QueueUrl })).catch(() => undefined);
+    }
     this.admin.destroy();
     this.clients.destroy();
+    this.sqs.destroy();
+  }
+
+  /**
+   * Per-test main queue + DLQ, mirroring scripts/localstack-init.sh but with a short visibility
+   * timeout so redelivery and redrive happen within a test.
+   */
+  async createQueues(options: { visibilityTimeoutSeconds?: number; maxReceiveCount?: number } = {}): Promise<void> {
+    const dlq = await this.sqs.send(new CreateQueueCommand({ QueueName: this.dlqName }));
+    this.dlqUrl = dlq.QueueUrl ?? '';
+    const attrs = await this.sqs.send(
+      new GetQueueAttributesCommand({ QueueUrl: this.dlqUrl, AttributeNames: ['QueueArn'] }),
+    );
+    const main = await this.sqs.send(
+      new CreateQueueCommand({
+        QueueName: this.queueName,
+        Attributes: {
+          VisibilityTimeout: String(options.visibilityTimeoutSeconds ?? 5),
+          RedrivePolicy: JSON.stringify({
+            deadLetterTargetArn: attrs.Attributes?.['QueueArn'],
+            maxReceiveCount: String(options.maxReceiveCount ?? 5),
+          }),
+        },
+      }),
+    );
+    this.queueUrl = main.QueueUrl ?? '';
+  }
+
+  async purgeQueues(): Promise<void> {
+    for (const QueueUrl of [this.queueUrl, this.dlqUrl]) await this.sqs.send(new PurgeQueueCommand({ QueueUrl }));
+  }
+
+  makeRelay(overrides: Partial<OutboxRelayDeps> = {}): OutboxRelay {
+    return new OutboxRelay({
+      doc: this.clients.doc,
+      outboxTable: this.tables.outbox,
+      shards: this.config.outboxPendingShards,
+      sender: new SqsMessageSender(this.sqs, this.queueUrl),
+      log: createLogger(testLogLevel()),
+      pageSize: this.config.relay.pageSize,
+      ...overrides,
+    });
+  }
+
+  makeWorker(
+    options: { gateway?: PaymentGateway; saga?: SagaRepository; logger?: Logger; settings?: Partial<WorkerSettings> } = {},
+  ): PaymentWorker {
+    return new PaymentWorker({
+      sqs: this.sqs,
+      queueUrl: this.queueUrl,
+      orders: this.orders,
+      saga: options.saga ?? this.saga,
+      gateway: options.gateway ?? new SimulatedPaymentGateway(this.config.paymentDeclineAboveCents),
+      settings: { ...this.config.worker, ...options.settings },
+      log: options.logger ?? createLogger(testLogLevel()),
+    });
+  }
+
+  /** Runs the relay until a pass publishes nothing. */
+  async drainRelay(relay: OutboxRelay = this.makeRelay()): Promise<number> {
+    let total = 0;
+    for (;;) {
+      const r = await relay.runOnce();
+      total += r.published;
+      if (r.published === 0 && r.failed === 0) return total;
+    }
+  }
+
+  /**
+   * Polls until `emptyPolls` consecutive receives return nothing (each waits up to 1 s), or the
+   * deadline passes. Returns every outcome observed.
+   */
+  async drainWorker(worker: PaymentWorker, options: { emptyPolls?: number; timeoutMs?: number } = {}) {
+    const outcomes: MessageOutcome[] = [];
+    const deadline = Date.now() + (options.timeoutMs ?? 30_000);
+    let empty = 0;
+    while (empty < (options.emptyPolls ?? 2) && Date.now() < deadline) {
+      const batch = await worker.pollOnce(1);
+      outcomes.push(...batch);
+      empty = batch.length === 0 ? empty + 1 : 0;
+    }
+    return outcomes;
+  }
+
+  async sendRaw(body: string): Promise<void> {
+    await this.sqs.send(new SendMessageCommand({ QueueUrl: this.queueUrl, MessageBody: body }));
+  }
+
+  /** Receives (without deleting) whatever is visible on a queue, for assertions. */
+  async peekAll(queueUrl: string, polls = 3): Promise<Message[]> {
+    const seen = new Map<string, Message>();
+    for (let i = 0; i < polls; i++) {
+      const out = await this.sqs.send(
+        new ReceiveMessageCommand({
+          QueueUrl: queueUrl,
+          MaxNumberOfMessages: 10,
+          WaitTimeSeconds: 1,
+          VisibilityTimeout: 30,
+          MessageSystemAttributeNames: ['ApproximateReceiveCount'],
+        }),
+      );
+      for (const m of out.Messages ?? []) seen.set(m.MessageId ?? '', m);
+    }
+    return [...seen.values()];
+  }
+
+  async queueDepth(queueUrl: string): Promise<{ visible: number; inFlight: number }> {
+    const out = await this.sqs.send(
+      new GetQueueAttributesCommand({
+        QueueUrl: queueUrl,
+        AttributeNames: ['ApproximateNumberOfMessages', 'ApproximateNumberOfMessagesNotVisible'],
+      }),
+    );
+    return {
+      visible: Number(out.Attributes?.['ApproximateNumberOfMessages'] ?? 0),
+      inFlight: Number(out.Attributes?.['ApproximateNumberOfMessagesNotVisible'] ?? 0),
+    };
   }
 
   /** Full consistent scan of one of this harness's tables (test assertions only). */

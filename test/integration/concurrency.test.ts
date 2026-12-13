@@ -10,7 +10,8 @@ import { burstPostOrders, captureLogger, Harness } from './harness';
  * every other request gets a confirmed 409 naming the product, and the final counters satisfy the
  * invariant with nothing left over. What it does not demonstrate on its own: the counters at every
  * intermediate instant. That property comes from each write being a single guarded atomic update
- * (see src/repositories/inventory.ts); this test checks the observable consequences.
+ * (see src/repositories/inventoryActions.ts), committed in one transaction with the order and its
+ * outbox event (src/repositories/orderCreation.ts); this test checks the observable consequences.
  *
  * Diagnostics printed (not asserted): what LocalStack + the SDK return for a failed condition
  * (is the ALL_OLD item image present?), how each 409 was established ('condition-image' vs
