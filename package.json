@@ -1,12 +1,15 @@
 {
   "name": "event-driven-order-engine",
   "version": "0.1.0",
-  "description": "High-throughput event-driven order processing engine built with Node.js, DynamoDB, and SQS",
+  "description": "Order API with oversell-safe inventory reservations, built with Node.js, TypeScript, DynamoDB, and LocalStack",
   "private": true,
-  "main": "dist/index.js",
-  "types": "dist/types/index.d.ts",
+  "main": "dist/app.js",
+  "types": "dist/app.d.ts",
   "scripts": {
+    "dev": "tsx watch src/server.ts",
     "build": "tsc -p tsconfig.build.json",
+    "start": "npm run build && node dist/server.js",
+    "seed": "tsx scripts/seed.ts",
     "typecheck": "tsc --noEmit",
     "clean": "rm -rf dist"
   },
