@@ -1,17 +1,23 @@
 {
   "name": "event-driven-order-engine",
   "version": "0.1.0",
-  "description": "High-throughput event-driven order processing engine built with Node.js, DynamoDB, and SQS",
+  "description": "Order API with oversell-safe inventory reservations, built with Node.js, TypeScript, DynamoDB, and LocalStack",
   "private": true,
-  "main": "dist/index.js",
-  "types": "dist/types/index.d.ts",
+  "main": "dist/app.js",
+  "types": "dist/app.d.ts",
   "scripts": {
-    "build": "tsc",
-    "clean": "rm -rf dist",
-    "lint": "tsc --noEmit"
+    "dev": "tsx watch src/server.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "npm run build && node dist/server.js",
+    "seed": "tsx scripts/seed.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:unit": "vitest run --project unit",
+    "test:integration": "vitest run --project integration",
+    "clean": "rm -rf dist"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=20.12.0"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "^3.758.0",
@@ -22,10 +28,11 @@
     "zod": "^3.24.2"
   },
   "devDependencies": {
-    "@types/express": "^5.0.0",
+    "@types/express": "^4.17.25",
     "@types/node": "^22.13.9",
     "pino-pretty": "^13.0.0",
     "tsx": "^4.19.3",
-    "typescript": "^5.8.2"
+    "typescript": "^5.8.2",
+    "vitest": "^3.2.7"
   }
 }

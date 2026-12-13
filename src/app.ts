@@ -1,0 +1,168 @@
+import { randomUUID } from 'node:crypto';
+import express, { type ErrorRequestHandler, type Express, type RequestHandler } from 'express';
+import { z } from 'zod';
+import {
+  AmountOverflowError,
+  InsufficientStockError,
+  InventoryContentionError,
+  ProductNotFoundError,
+  TooManyItemsError,
+} from './errors';
+import type { OrderEventsPublisher } from './events/publisher';
+import type { Logger } from './logger';
+import type { InventoryRepository } from './repositories/inventory';
+import type { OrdersRepository } from './repositories/orders';
+import { OrderService } from './services/orderService';
+import { CreateOrderInputSchema } from './types';
+
+declare global {
+  namespace Express {
+    interface Locals {
+      requestId: string;
+      log: Logger;
+      orderId?: string;
+    }
+  }
+}
+
+export interface AppDeps {
+  readonly inventory: InventoryRepository;
+  readonly orders: OrdersRepository;
+  readonly publisher: OrderEventsPublisher;
+  readonly logger: Logger;
+}
+
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+const OrderIdParamSchema = z.string().uuid();
+
+/** Builds the Express app without binding a port (src/server.ts listens; tests use port 0). */
+export function createApp(deps: AppDeps): Express {
+  const app = express();
+  app.disable('x-powered-by');
+  const service = new OrderService(deps);
+
+  app.use(requestContext(deps.logger));
+  app.use(express.json({ limit: '100kb' }));
+
+  app.post('/orders', async (req, res, next) => {
+    const parsed = CreateOrderInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
+      return;
+    }
+    try {
+      const order = await service.createOrder(parsed.data, {
+        log: res.locals.log,
+        onOrderId: (orderId) => {
+          res.locals.orderId = orderId;
+        },
+      });
+      res.status(201).location(`/orders/${order.orderId}`).json(order);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/orders/:id', async (req, res, next) => {
+    const id = OrderIdParamSchema.safeParse(req.params.id);
+    if (!id.success) {
+      res.status(404).json({ error: 'ORDER_NOT_FOUND' });
+      return;
+    }
+    res.locals.orderId = id.data;
+    try {
+      const order = await deps.orders.get(id.data, { consistent: true });
+      if (order === undefined) res.status(404).json({ error: 'ORDER_NOT_FOUND' });
+      else res.status(200).json(order);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.use((_req, res) => {
+    res.status(404).json({ error: 'NOT_FOUND' });
+  });
+  app.use(errorHandler);
+  return app;
+}
+
+function requestContext(logger: Logger): RequestHandler {
+  return (req, res, next) => {
+    const incoming = req.get('x-request-id');
+    const requestId = incoming !== undefined && REQUEST_ID_PATTERN.test(incoming) ? incoming : randomUUID();
+    const started = process.hrtime.bigint();
+    res.locals.requestId = requestId;
+    res.locals.log = logger.child({ requestId });
+    res.setHeader('X-Request-Id', requestId);
+    res.on('finish', () => {
+      const durationMs = Number(process.hrtime.bigint() - started) / 1e6;
+      const fields = {
+        method: req.method,
+        path: req.path,
+        status: res.statusCode,
+        durationMs: Math.round(durationMs * 10) / 10,
+        ...(res.locals.orderId !== undefined ? { orderId: res.locals.orderId } : {}),
+      };
+      if (res.statusCode >= 500) res.locals.log.error(fields, 'request completed');
+      else res.locals.log.info(fields, 'request completed');
+    });
+    next();
+  };
+}
+
+function isBodyParserError(err: unknown): err is { type: string; status: number } {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    typeof (err as { type?: unknown }).type === 'string' &&
+    typeof (err as { status?: unknown }).status === 'number'
+  );
+}
+
+/**
+ * Central mapping from errors to sanitized responses. Responses never contain stack traces,
+ * AWS error names/messages, or request metadata; details go to the log with the request id.
+ */
+const errorHandler: ErrorRequestHandler = (err: unknown, _req, res, next) => {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  const log: Logger = res.locals.log;
+  const requestId: string = res.locals.requestId;
+
+  if (isBodyParserError(err)) {
+    if (err.type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'MALFORMED_JSON' });
+      return;
+    }
+    if (err.type === 'entity.too.large') {
+      res.status(413).json({ error: 'PAYLOAD_TOO_LARGE' });
+      return;
+    }
+    if (err.status >= 400 && err.status < 500) {
+      res.status(err.status).json({ error: 'BAD_REQUEST' });
+      return;
+    }
+  }
+  if (err instanceof InsufficientStockError) {
+    log.info({ productId: err.productId, evidence: err.evidence }, 'insufficient stock');
+    res.status(409).json({ error: 'INSUFFICIENT_STOCK', productId: err.productId });
+    return;
+  }
+  if (err instanceof ProductNotFoundError) {
+    res.status(404).json({ error: 'PRODUCT_NOT_FOUND', productIds: err.productIds });
+    return;
+  }
+  if (err instanceof TooManyItemsError || err instanceof AmountOverflowError) {
+    res.status(400).json({ error: err.code, message: err.message });
+    return;
+  }
+  if (err instanceof InventoryContentionError) {
+    log.warn({ err }, 'inventory contention');
+    res.status(503).setHeader('Retry-After', '1').json({ error: 'SERVICE_UNAVAILABLE', requestId });
+    return;
+  }
+  log.error({ err }, 'request failed');
+  res.status(500).json({ error: 'INTERNAL_ERROR', requestId });
+};

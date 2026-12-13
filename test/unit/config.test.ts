@@ -1,0 +1,54 @@
+import { describe, expect, it } from 'vitest';
+import { buildDynamoClientConfig } from '../../src/aws/clients';
+import { parseConfig } from '../../src/config';
+import { classifyWriteFailure } from '../../src/repositories/dynamoErrors';
+
+describe('config', () => {
+  it('defaults to LocalStack and the init-script resource names', () => {
+    const c = parseConfig({});
+    expect(c).toMatchObject({
+      endpoint: 'http://localhost:4566',
+      isLocalStack: true,
+      region: 'us-east-1',
+      inventoryTable: 'Inventory',
+      ordersTable: 'Orders',
+      orderEventsQueue: 'order-events-queue',
+      port: 3000,
+    });
+    expect(buildDynamoClientConfig(c).credentials).toEqual({ accessKeyId: 'test', secretAccessKey: 'test' });
+  });
+
+  it('AWS_ENDPOINT=aws selects real AWS with the default credential chain', () => {
+    const c = parseConfig({ AWS_ENDPOINT: 'aws' });
+    expect(c.endpoint).toBeUndefined();
+    expect(c.isLocalStack).toBe(false);
+    const sdk = buildDynamoClientConfig(c);
+    expect(sdk.credentials).toBeUndefined();
+    expect(sdk.endpoint).toBeUndefined();
+  });
+
+  it('never gives dummy credentials to a non-local endpoint', () => {
+    const c = parseConfig({ AWS_ENDPOINT: 'https://dynamodb.example.com' });
+    expect(c.isLocalStack).toBe(false);
+    expect(buildDynamoClientConfig(c).credentials).toBeUndefined();
+  });
+
+  it('rejects a malformed endpoint', () => {
+    expect(() => parseConfig({ AWS_ENDPOINT: 'not a url' })).toThrow(/AWS_ENDPOINT/);
+  });
+});
+
+describe('classifyWriteFailure (non-conditional write errors)', () => {
+  it.each([
+    ['ValidationException', 'rejected'],
+    ['ResourceNotFoundException', 'rejected'],
+    ['ThrottlingException', 'contention'],
+    ['ProvisionedThroughputExceededException', 'contention'],
+    ['TimeoutError', 'ambiguous'],
+    ['InternalServerError', 'ambiguous'],
+    ['TransactionInProgressException', 'ambiguous'],
+    ['SomethingNew', 'ambiguous'],
+  ])('%s -> %s', (name, kind) => {
+    expect(classifyWriteFailure(Object.assign(new Error(name), { name }))).toBe(kind);
+  });
+});
