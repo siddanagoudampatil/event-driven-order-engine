@@ -50,17 +50,22 @@ The worker only moves an order out of `INVENTORY_RESERVED`. Both transitions are
 | **Idempotency keys**: 50 concurrent requests with the same key and body, and only **one** unit in stock, give one `201` and 49 × `200` with the same `orderId`, plus one reservation and one event. Same key with a different body gives `422`. Equivalent bodies replay. A key can be reused after its logical expiry, before TTL runs. | [`idempotency.test.ts`](test/integration/idempotency.test.ts), [`app.test.ts`](test/unit/app.test.ts) |
 | **Relay**: every pending record reaches SQS (paginated query, batches ≤ 10). With mixed success, only accepted entries are cleared. A crash after send and before clear re-sends the same `eventId`, and the worker applies it once. | [`relay.test.ts`](test/integration/relay.test.ts), [`relayWorker.test.ts`](test/unit/relayWorker.test.ts) |
 | **Saga**: approved → `PAID` with stock still reserved. Declined → `CANCELLED`, with stock returned exactly once under double and triple delivery. Orders over the amount limit are declined. | [`saga.test.ts`](test/integration/saga.test.ts), [`saga.test.ts` (unit)](test/unit/saga.test.ts) |
-| **Retries and DLQ**: a `flaky-` payment fails on the first delivery and succeeds on redelivery, even across a worker restart. "Payment succeeded, saga write didn't commit" retries with the same payment key: one charge, one transition. Poison messages reach the DLQ after 5 receives without changing order state or stock. | [`saga.test.ts`](test/integration/saga.test.ts) |
+| **Retries and DLQ**: a `flaky-` payment fails on the first delivery and succeeds on redelivery. The retry is handled by a fresh worker and gateway object inside the same test process, which simulates a restart; it is not a separate OS process. "Payment succeeded, saga write didn't commit" retries with the same payment key: one charge, one transition. Poison messages reach the DLQ after 5 receives without changing order state or stock. | [`saga.test.ts`](test/integration/saga.test.ts) |
 | **Concurrency + saga**: 500 requests for 100 units, then relay + worker with a decline subset. Exact paid/cancelled counts; `reserved = paid`, `available = cancelled`. Re-delivering every event changes nothing. | [`sagaConcurrency.test.ts`](test/integration/sagaConcurrency.test.ts) |
 | **Input and HTTP behaviour**: strict input (client-sent prices, status and ids → `400`), a malformed `Idempotency-Key` → `400`, sanitized `500`, `503` with `Retry-After` | [`schemas.test.ts`](test/unit/schemas.test.ts), [`app.test.ts`](test/unit/app.test.ts) |
 | **Configuration**: dummy credentials only for LocalStack, real-AWS opt-in, the long poll must fit inside the SQS request timeout | [`config.test.ts`](test/unit/config.test.ts) |
 
 ### Observed results (LocalStack 4.4.0)
 
-From the final milestone 2 run: `npm ci`, `npm run typecheck`, `npm run build`, then `npm test` against an isolated LocalStack 4.4.0. **145 tests passed: 122 unit, 23 integration, 0 skipped.**
+**Fresh-clone verification.** The branch was cloned fresh at commit `249202d` and checked against an [isolated LocalStack instance](#isolated-localstack-for-verification):
+- `npm ci`, `npm run typecheck`, `npm run build` and `npm test` all passed. **145 tests passed: 122 unit, 23 integration, 0 skipped.**
+- The init hook provisioned every table and queue on first start.
+- Running the hook a second time against the same instance exited 0 and skipped every existing resource. A before/after snapshot (tables, keys, GSI, TTL, queue attributes and the RedrivePolicy) was identical.
+
+Output of that run:
 
 ```
-Concurrency test: 500 concurrent POST /orders for FLASH-001 (stock 100) in 1318 ms
+Concurrency test: 500 concurrent POST /orders for FLASH-001 (stock 100) in 1484 ms
   peak simultaneous in-flight requests at the server: 500
   HTTP 201: 100
   HTTP 409: 400                       (every 409 body: {"error":"INSUFFICIENT_STOCK","productId":"FLASH-001"})
@@ -71,20 +76,39 @@ Concurrency test: 500 concurrent POST /orders for FLASH-001 (stock 100) in 1318 
 
 Idempotency race: 50 same-key POSTs, stock 1 -> 201 x 1, 200 x 49; distinct orderIds 1; peak in-flight 50
 
-Saga burst: 100 orders (25 decline- customers) -> PAID 75, CANCELLED 25; relay+worker 3354 ms;
-  outcomes {"paid":75,"cancelled":25}; final FLASH-001 stock=100 reserved=75 available=25
+Saga burst: 100 orders (26 decline- customers) -> PAID 74, CANCELLED 26; relay+worker 3369 ms;
+  outcomes {"paid":74,"cancelled":26}; final FLASH-001 stock=100 reserved=74 available=26
   (then all 100 events re-delivered: 100 x duplicate, counters unchanged)
 ```
 
-Every fourth request in the saga burst uses a `decline-` customer. Which 100 of the 500 requests win varies from run to run, so the paid/cancelled split varies too (an earlier run gave 74/26). The test asserts the split that the stored orders imply, not a fixed number. In the poison-message test, 3 invalid messages were received 15 times in total (5 each) and then appeared in the DLQ.
+**Saga burst.** The initial burst is fixed and asserted: 100 × `201` and 400 × `409`. Every fourth request uses a `decline-` customer, but which 100 of the 500 requests win the reservation race varies from run to run, so the PAID/CANCELLED split varies too. The 74/26 above is one observed run; its final counters (`stock=100`, `reserved=74`, `available=26`) match the 74 paid and 26 cancelled orders. The test asserts that the counters match whatever split the stored orders show, not a fixed split.
 
-Also checked by hand against the isolated instance:
+**Poison messages.** 3 invalid messages were received 15 times in total (5 each) and then appeared in the DLQ.
+
+**Checked by hand** against the same isolated instance, following [Getting started](#getting-started):
 - `npm run dev`, `npm run relay` and `npm run worker` ran as separate processes.
-- A keyed POST, then the same POST again, returned `201` then `200`.
-- The order reached `PAID`; a `decline-` order reached `CANCELLED` (`PAYMENT_DECLINED`).
-- SIGTERM stopped the relay and worker after their in-flight batches (`relay stopped`, `worker stopped`).
+- A keyed POST returned `201`; the same POST again returned `200` with the same `orderId`; the same key with a different body returned `422`.
+- The order reached `PAID`; a `decline-1` order reached `CANCELLED` (`PAYMENT_DECLINED`). FLASH-001 ended at 100/2/98.
+- SIGTERM stopped the relay and worker after their in-flight work (`relay stopped`, `worker stopped`). This was a single manual check, not an automated test.
 
-Milestone 1 was additionally verified from a fresh `git clone` (commit `655f73e`, 92 tests). Milestone 2 has not had a separate fresh-clone run.
+Milestone 1 was verified the same way from a fresh clone of commit `655f73e` (92 tests).
+
+### What is and isn't verified
+
+- **Automated against LocalStack** (`npm test`):
+  - the 500-request stock test and the 50-request idempotency race;
+  - the relay: pagination, partial batch failure, and a crash between send and clear (the partial failure and the crash are injected by the test);
+  - the saga: end to end, declines with repeated delivery, the `flaky-` retry, and "payment succeeded, saga write didn't commit" (the saga write is made to fail once by a test wrapper);
+  - the DLQ after 5 receives;
+  - the 500-request saga burst with full redelivery.
+- **Unit tests only:**
+  - retries on `TransactionConflict`, transaction-in-progress and throttling, and the `503` when the budget runs out. **Real DynamoDB transaction conflicts were not reproduced**: LocalStack 4.4.0 never produced one, even with 60 concurrent transactions on one item;
+  - the worker's handling of an ambiguous saga write.
+- **Manual only:** SIGINT/SIGTERM graceful shutdown of the relay and worker.
+- **Not tested:** the visibility heartbeat that extends a message's visibility during slow processing.
+- **Not verified:**
+  - Payment idempotency across process restarts. `SimulatedPaymentGateway` remembers keys in memory, and the tests share one instance between the two attempts. In production this guarantee depends on the payment provider honouring idempotency keys.
+  - Behaviour on real AWS.
 
 Integration tests create uniquely named tables and queues per test file and delete them afterwards, so they don't touch the resources `npm run seed` uses. If LocalStack is **unreachable**, the integration suite is skipped with a banner. If it is reachable and anything fails, the run fails.
 
@@ -201,7 +225,7 @@ Because nothing partial can commit, milestone 1's release-on-failure compensatio
 | Transient payment error | Not deleted. Visibility is set to `WORKER_RETRY_DELAY_SECONDS`, and the retry uses the same payment key. |
 | Payment succeeded, saga write failed (contention, error) | Not deleted. On redelivery the gateway receives the **same key** and returns the same outcome and reference: one payment effect, one transition. **A real provider must honour idempotency keys** for this to hold; Stripe-style APIs do. |
 | Saga write ambiguous (timeout) | Consistent read of `ProcessedEvents`. The message is deleted only if the commit is visible; otherwise it is left for redelivery. |
-| Slow processing | A heartbeat extends visibility every `visibility/2` seconds, for at most `WORKER_MAX_PROCESSING_SECONDS`. After that, a stuck message becomes visible again. |
+| Slow processing | A heartbeat extends visibility every `visibility/2` seconds, for at most `WORKER_MAX_PROCESSING_SECONDS`. After that, a stuck message becomes visible again. The heartbeat is not covered by any test. |
 | Poison message | Received 5 times, then moved to `order-events-dlq` by SQS. **Redrive changes no order state and releases no stock.** The order stays `INVENTORY_RESERVED` until an operator acts on the dead letter. |
 
 The `SimulatedPaymentGateway` is deterministic:
@@ -248,7 +272,7 @@ npm run relay              # in a second terminal: outbox -> SQS
 npm run worker             # in a third terminal: payment saga step
 ```
 
-If your LocalStack container was created before milestone 2, recreate it so the init hook adds the new tables and queues: `docker compose down && docker compose up -d && npm run seed`. LocalStack keeps data in memory here.
+If your LocalStack container was created before milestone 2, recreate it so the init hook adds the new tables and queues: `docker compose down && docker compose up -d && npm run seed`. LocalStack keeps data in memory here, so **removing the container discards all of its tables, queues and orders**.
 
 ```bash
 curl -s -X POST http://localhost:3000/orders \
@@ -270,7 +294,39 @@ npm run test:unit          # no LocalStack needed
 npm run test:integration
 ```
 
-`npm run build` compiles `src/` to `dist/`, and `npm start` runs the built API. The relay and worker handle SIGINT/SIGTERM by finishing the in-flight batch (the worker also waits for its current long poll, at most `WORKER_WAIT_TIME_SECONDS`) and then exiting. Logs are JSON (Pino); pipe them through `npx pino-pretty` to read them.
+`npm run build` compiles `src/` to `dist/`, and `npm start` runs the built API. The relay and worker handle SIGINT/SIGTERM by finishing the in-flight batch (the worker also waits for its current long poll, at most `WORKER_WAIT_TIME_SECONDS`) and then exiting. This was checked by hand, not by an automated test. Logs are JSON (Pino); pipe them through `npx pino-pretty` to read them.
+
+### Isolated LocalStack (for verification)
+
+`docker compose up -d` always uses the container name `order_engine_localstack` and port 4566. To verify without touching that instance or its data, start a separate container with the same image, services and init hook on another port. These are the commands used for the [fresh-clone verification](#observed-results-localstack-440), run from the repository root:
+
+```bash
+# Isolated instance: own name, host port 4588, in-memory data; the init hook runs on startup.
+docker run -d --rm --name oe_fresh_localstack -p 4588:4566 \
+  -e SERVICES=sqs,dynamodb -e AWS_DEFAULT_REGION=us-east-1 \
+  -v "$PWD/scripts/localstack-init.sh:/etc/localstack/init/ready.d/localstack-init.sh:ro" \
+  localstack/localstack:4.4.0
+docker logs oe_fresh_localstack 2>&1 | grep "Initialization Completed"   # repeat until it appears
+
+# Point this shell at the isolated instance (API on 3088). Repeat these exports in every
+# terminal you use; a shell without them targets localhost:4566.
+export AWS_ENDPOINT=http://localhost:4588 PORT=3088
+
+npm run seed       # seeds the isolated instance
+npm run dev        # API on http://localhost:3088
+npm run relay      # in another terminal, after the exports
+npm run worker     # in another terminal, after the exports
+npm test           # integration tests create and delete their own tables and queues there
+
+# Optional: re-run the init hook inside the isolated container (idempotent).
+docker exec oe_fresh_localstack bash /etc/localstack/init/ready.d/localstack-init.sh
+
+# Cleanup: stop the processes (Ctrl-C / SIGTERM), then stop the container. Because of --rm,
+# stopping also removes it, and its in-memory data is discarded.
+docker stop oe_fresh_localstack
+```
+
+Every command above affects only `oe_fresh_localstack` on port 4588, as long as `AWS_ENDPOINT` is set in that shell. The `docker compose` commands elsewhere in this README act on `order_engine_localstack` instead.
 
 ### Configuration
 
@@ -340,7 +396,7 @@ scripts/localstack-init.sh        # Idempotent tables, TTL, queues, DLQ redrive
 - **The 100-action limit.** Three actions are fixed, so an order can hold at most **97 distinct products**. That is fine for a storefront cart; larger orders would need splitting.
 - **Contention.** Transactions on a hot item can be cancelled with `TransactionConflict`. They are retried with bounded, jittered backoff and never reported as out-of-stock.
 
-LocalStack never produced conflicts in testing, so that path is unit-tested only (see the open risks below).
+LocalStack never produced conflicts in testing, so that path is unit-tested only (see [What is and isn't verified](#what-is-and-isnt-verified)).
 
 **Outbox + polling relay, not DynamoDB Streams.** Polling a sparse GSI is easy to run locally, easy to test (crash windows, mixed batch results) and easy to reason about: a record is pending until SQS accepted it. The costs:
 - Polling latency (`RELAY_POLL_INTERVAL_MS`) and read cost while idle.
