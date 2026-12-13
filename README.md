@@ -1,8 +1,42 @@
 # Event-Driven Order Engine
 
-An order API in Node.js and TypeScript designed to **prevent overselling inventory under concurrent requests**. Each reservation is a guarded DynamoDB update: the condition `available >= :q` and the counter change are applied atomically in a single write, so the availability check and the decrement can't be split by another request. In the tested scenario (500 concurrent single-unit orders against 100 units, see [Observed results](#observed-results-localstack-440)), exactly 100 orders succeeded and none oversold. The API runs locally against DynamoDB emulated by [LocalStack](https://localstack.cloud/). An SQS queue is also provisioned for milestone 2 but is currently unused.
+An order backend in Node.js and TypeScript that **prevents overselling inventory under concurrent requests** and runs a **payment saga over SQS** with at-least-once delivery and idempotent processing. It runs locally against DynamoDB and SQS emulated by [LocalStack](https://localstack.cloud/).
 
-Milestone 1 (this repo today) is the synchronous order API and its concurrency and failure handling. The SQS worker, saga, and outbox are on the [roadmap](#roadmap).
+- **Order API:** each order is **one DynamoDB transaction**. It reserves stock with guarded updates, writes the order, writes an `ORDER_CREATED` event to a **transactional outbox** and, when the client sends an `Idempotency-Key`, claims that key. All of it commits, or none of it.
+- **Outbox relay:** a separate process publishes pending events to SQS.
+- **Payment worker:** a separate process that runs the saga's payment step. It moves each order to `PAID`, or to `CANCELLED` with its stock released, exactly once per event, even when SQS delivers the event more than once.
+
+In the tested scenario, 500 concurrent single-unit orders against 100 units gave exactly 100 orders with no oversell. After the relay and worker drained, the inventory counters matched the payment outcomes exactly (see [Observed results](#observed-results-localstack-440)).
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  C[Client] -->|POST /orders<br/>Idempotency-Key| API[Order API<br/>npm run dev]
+  API -->|"one TransactWriteItems<br/>reserve stock (guarded) + order + outbox event (+ key)"| DDB[(DynamoDB<br/>Inventory · Orders · Outbox · IdempotencyKeys)]
+  R[Outbox relay<br/>npm run relay] -->|query sparse index PendingByShard| DDB
+  R -->|SendMessageBatch ≤ 10| Q[[SQS order-events-queue]]
+  R -->|clear pending flag<br/>for accepted entries only| DDB
+  Q -->|long poll| W[Payment worker<br/>npm run worker]
+  W -->|charge, key order-&lt;id&gt;| PG[PaymentGateway<br/>simulated]
+  W -->|"approved: one tx → PAID<br/>declined: one tx → CANCELLED + release stock<br/>+ ProcessedEvents(eventId)"| DDB
+  Q -.->|after 5 receives<br/>RedrivePolicy| DLQ[[SQS order-events-dlq]]
+```
+
+### Order state machine
+
+```
+          POST /orders (one transaction)
+                    │
+                    ▼
+          INVENTORY_RESERVED ──── payment approved ────▶ PAID      (stock stays reserved)
+                    │
+                    └──────────── payment declined ────▶ CANCELLED (stock released, once)
+```
+
+The worker only moves an order out of `INVENTORY_RESERVED`. Both transitions are conditional on that status and commit atomically with a `ProcessedEvents` record, so neither can happen twice. `GET /orders/:id` shows the current status, plus `paidAt`/`paymentReference` or `cancelledAt`/`cancelReason`.
 
 ---
 
@@ -10,154 +44,252 @@ Milestone 1 (this repo today) is the synchronous order API and its concurrency a
 
 | Behavior | How it's verified |
 |---|---|
-| **No oversell under contention**: 500 concurrent `POST /orders` for 1 unit against 100 in stock gives exactly 100 × `201` and 400 × `409 INSUFFICIENT_STOCK` (`productId: FLASH-001`). The final consistent read shows `stock=100, reserved=100, available=0`. | [`test/integration/concurrency.test.ts`](test/integration/concurrency.test.ts) (real HTTP API + LocalStack) |
-| Multi-product orders reserve all-or-nothing: one out-of-stock item leaves the other item's counters unchanged | [`test/integration/orders.test.ts`](test/integration/orders.test.ts) |
-| Order-write failure handling: a definite failure releases the reservation, an ambiguous failure keeps it, and an ambiguous-but-committed write is confirmed by a consistent read | [`test/integration/orders.test.ts`](test/integration/orders.test.ts), [`test/unit/orderService.test.ts`](test/unit/orderService.test.ts) |
-| Only a confirmed stock condition produces `409`. Transaction conflicts, unexplained cancellations, throttling, missing or malformed items, and timeouts do not. | [`test/unit/inventoryRepository.test.ts`](test/unit/inventoryRepository.test.ts) |
-| Duplicate product lines are merged before reserving. More than 100 distinct products is rejected before any write. Quantity and money overflow are rejected. | [`test/unit/orderMath.test.ts`](test/unit/orderMath.test.ts), [`test/unit/inventoryRepository.test.ts`](test/unit/inventoryRepository.test.ts) |
-| Strict input: client-sent prices, status, ids, timestamps, empty `items`, and nonpositive quantities return `400` | [`test/unit/schemas.test.ts`](test/unit/schemas.test.ts) |
-| HTTP error mapping: malformed JSON `400`, unknown product `404`, sanitized `500` (no stack traces or AWS errors) | [`test/unit/app.test.ts`](test/unit/app.test.ts) |
-| LocalStack-only dummy credentials, real-AWS opt-in | [`test/unit/config.test.ts`](test/unit/config.test.ts) |
+| **No oversell under contention**: 500 concurrent `POST /orders` for 1 unit against 100 in stock give exactly 100 × `201` and 400 × `409 INSUFFICIENT_STOCK` (`productId: FLASH-001`), with no other responses. Final counters are `stock=100, reserved=100, available=0`. Each `201` order has exactly one outbox record. | [`concurrency.test.ts`](test/integration/concurrency.test.ts) (real HTTP API + LocalStack) |
+| **Atomic creation**: a cancelled transaction (for example, an `orderId` collision) rolls back every reservation. An ambiguous outcome is resolved with a consistent read, and stock is never released on the API path. | [`orders.test.ts`](test/integration/orders.test.ts), [`orderService.test.ts`](test/unit/orderService.test.ts) |
+| **Transaction mapping**: action counts and conditions, the 97-product limit (exactly 100 actions), bounded jittered retries that resend the identical request, and per-action cancellation mapping. Only a failed reserve condition yields `409`. Conflicts, throttling and unexplained cancellations never do. An exhausted retry budget yields `503`. | [`orderCreation.test.ts`](test/unit/orderCreation.test.ts) |
+| **Idempotency keys**: 50 concurrent requests with the same key and body, and only **one** unit in stock, give one `201` and 49 × `200` with the same `orderId`, plus one reservation and one event. Same key with a different body gives `422`. Equivalent bodies replay. A key can be reused after its logical expiry, before TTL runs. | [`idempotency.test.ts`](test/integration/idempotency.test.ts), [`app.test.ts`](test/unit/app.test.ts) |
+| **Relay**: every pending record reaches SQS (paginated query, batches ≤ 10). With mixed success, only accepted entries are cleared. A crash after send and before clear re-sends the same `eventId`, and the worker applies it once. | [`relay.test.ts`](test/integration/relay.test.ts), [`relayWorker.test.ts`](test/unit/relayWorker.test.ts) |
+| **Saga**: approved → `PAID` with stock still reserved. Declined → `CANCELLED`, with stock returned exactly once under double and triple delivery. Orders over the amount limit are declined. | [`saga.test.ts`](test/integration/saga.test.ts), [`saga.test.ts` (unit)](test/unit/saga.test.ts) |
+| **Retries and DLQ**: a `flaky-` payment fails on the first delivery and succeeds on redelivery, even across a worker restart. "Payment succeeded, saga write didn't commit" retries with the same payment key: one charge, one transition. Poison messages reach the DLQ after 5 receives without changing order state or stock. | [`saga.test.ts`](test/integration/saga.test.ts) |
+| **Concurrency + saga**: 500 requests for 100 units, then relay + worker with a decline subset. Exact paid/cancelled counts; `reserved = paid`, `available = cancelled`. Re-delivering every event changes nothing. | [`sagaConcurrency.test.ts`](test/integration/sagaConcurrency.test.ts) |
+| **Input and HTTP behaviour**: strict input (client-sent prices, status and ids → `400`), a malformed `Idempotency-Key` → `400`, sanitized `500`, `503` with `Retry-After` | [`schemas.test.ts`](test/unit/schemas.test.ts), [`app.test.ts`](test/unit/app.test.ts) |
+| **Configuration**: dummy credentials only for LocalStack, real-AWS opt-in, the long poll must fit inside the SQS request timeout | [`config.test.ts`](test/unit/config.test.ts) |
 
 ### Observed results (LocalStack 4.4.0)
 
-The 500-request concurrency test printed these results against LocalStack 4.4.0:
+From the final milestone 2 run: `npm ci`, `npm run typecheck`, `npm run build`, then `npm test` against an isolated LocalStack 4.4.0. **145 tests passed: 122 unit, 23 integration, 0 skipped.**
 
 ```
-peak simultaneous in-flight requests at the server: 500
-HTTP 201: 100
-HTTP 409: 400                       (every 409 body: {"error":"INSUFFICIENT_STOCK","productId":"FLASH-001"})
-409 evidence: condition-image=400   (the follow-up-read fallback was not used)
-distinct 201 orderIds: 100; stored orders (consistent read): 100
-final FLASH-001 (consistent read): stock=100 reserved=100 available=0
+Concurrency test: 500 concurrent POST /orders for FLASH-001 (stock 100) in 1318 ms
+  peak simultaneous in-flight requests at the server: 500
+  HTTP 201: 100
+  HTTP 409: 400                       (every 409 body: {"error":"INSUFFICIENT_STOCK","productId":"FLASH-001"})
+  409 evidence: condition-image=400
+  distinct 201 orderIds: 100; stored orders (consistent read): 100
+  outbox records: 100 (orders with exactly one: 100)
+  final FLASH-001 (consistent read): stock=100 reserved=100 available=0
+
+Idempotency race: 50 same-key POSTs, stock 1 -> 201 x 1, 200 x 49; distinct orderIds 1; peak in-flight 50
+
+Saga burst: 100 orders (25 decline- customers) -> PAID 75, CANCELLED 25; relay+worker 3354 ms;
+  outcomes {"paid":75,"cancelled":25}; final FLASH-001 stock=100 reserved=75 available=25
+  (then all 100 events re-delivered: 100 x duplicate, counters unchanged)
 ```
 
-No other status codes and no connection errors occurred. LocalStack returned the item image (`ALL_OLD`) with each failed conditional update, so all 400 conflicts were classified from the item as the condition saw it. The follow-up read described below was not used in these runs.
+Every fourth request in the saga burst uses a `decline-` customer. Which 100 of the 500 requests win varies from run to run, so the paid/cancelled split varies too (an earlier run gave 74/26). The test asserts the split that the stored orders imply, not a fixed number. In the poison-message test, 3 invalid messages were received 15 times in total (5 each) and then appeared in the DLQ.
 
-**Fresh-clone verification:** the [Getting started](#getting-started) walkthrough (`npm ci` → `docker compose up -d` from an empty LocalStack → `npm run seed` → `npm run dev` → the curl examples), `npm run typecheck`, `npm run build`, and `npm test` all passed from a fresh `git clone` of commit `655f73e`. All **92 tests passed** (84 unit, 8 integration, 0 skipped). The run used an isolated LocalStack 4.4.0 instance with port overrides (`AWS_ENDPOINT=http://localhost:4577`, `PORT=3077`), so it didn't touch an existing dev instance. The fresh clone produced the same concurrency results shown above.
+Also checked by hand against the isolated instance:
+- `npm run dev`, `npm run relay` and `npm run worker` ran as separate processes.
+- A keyed POST, then the same POST again, returned `201` then `200`.
+- The order reached `PAID`; a `decline-` order reached `CANCELLED` (`PAYMENT_DECLINED`).
+- SIGTERM stopped the relay and worker after their in-flight batches (`relay stopped`, `worker stopped`).
 
-The integration tests create their own uniquely named tables and drop them afterwards, so they don't touch the data `npm run seed` writes. If LocalStack is **unreachable**, the integration suite is skipped with a banner saying the no-oversell test has not run. If LocalStack is reachable and anything fails, the run fails.
+Milestone 1 was additionally verified from a fresh `git clone` (commit `655f73e`, 92 tests). Milestone 2 has not had a separate fresh-clone run.
+
+Integration tests create uniquely named tables and queues per test file and delete them afterwards, so they don't touch the resources `npm run seed` uses. If LocalStack is **unreachable**, the integration suite is skipped with a banner. If it is reachable and anything fails, the run fails.
 
 ---
 
 ## How the no-oversell design works
 
-Each inventory item stores four numbers:
-
-| Attribute | Meaning |
-|---|---|
-| `stock` | Units owned. Only the seed writes it. |
-| `available` | Units that can still be reserved |
-| `reserved` | Units held by orders |
-| `priceCents` | Integer price in cents |
+Each inventory item stores `stock` (units owned; only the seed writes it), `available`, `reserved` and `priceCents`.
 
 **Invariant:** `available + reserved = stock`, `available >= 0`, `reserved >= 0`.
 
-A reservation is a single conditional `UpdateItem`:
+A reservation is a guarded update, one per distinct product, inside the order's transaction:
 
 ```
 UpdateExpression:    SET reserved = reserved + :q, available = available - :q
 ConditionExpression: attribute_exists(productId) AND available >= :q
 ```
 
-**Why the invariant holds on every write.** DynamoDB evaluates the condition and applies the update atomically on a single item. No other write to that item can land between "is there enough?" and "take it". Each update adds `:q` to one counter and subtracts the same `:q` from the other, so the sum stays equal to `stock`. The guard `available >= :q` is checked against the item's current value, so `available` can't go below zero. Release is the mirror image (`reserved >= :q`). An order for several distinct products uses one `TransactWriteItems` with one guarded update per product, so it reserves all of them or none.
+DynamoDB evaluates the condition and applies the update atomically, so no other write can land between "is there enough?" and "take it". Each update moves `:q` from one counter to the other, so the sum stays equal to `stock`, and the guard keeps `available` from going negative. A release (payment declined) is the mirror image, guarded by `reserved >= :q`.
 
-**When a request gets `409`.** Only when DynamoDB rejected the guarded update because of its condition (a `ConditionalCheckFailedException`, or a transaction cancellation reason of `ConditionalCheckFailed` for that product). The service then works out *which* clause failed:
+**When a request gets `409`.** Only when the transaction is cancelled with `ConditionalCheckFailed` on a *reserve action*, and that product's item image (`ReturnValuesOnConditionCheckFailure: ALL_OLD`) shows `available < :q`. Cancellation reasons are mapped by action index, so a failed idempotency, order or outbox condition is never mistaken for a stock failure. If no image comes back, a strongly consistent read rules out the other clauses:
+- a missing item is `404`;
+- a malformed item is `500`;
+- a well-formed item means the stock clause failed.
 
-1. **Item image (preferred).** The update asks for `ReturnValuesOnConditionCheckFailure: ALL_OLD`, so DynamoDB returns the item exactly as the condition saw it. `available < :q` in that image means `409`. An image that shows enough stock, or no numeric `available`, does not.
-2. **Elimination (fallback when no image comes back).** A strongly consistent read only rules out the other clause. A missing item means `404`, and a malformed item means `500`. If the item exists and is well-formed, `attribute_exists(productId)` held, so `available >= :q` is the only clause that can have failed. The stock level the read *currently* shows is never used, so a request can't get a `409` just because stock is low now. **This fallback assumes inventory records are not deleted, reseeded, or replaced while orders are being served.** If one were deleted and recreated, or reseeded, between the failed update and the read, the read could describe a different item than the one the condition evaluated. That is why `npm run seed` must run before traffic. In the [observed runs](#observed-results-localstack-440) this fallback was not used, because LocalStack returned the item image with every failed update.
+The read's *current* stock is never used as evidence. This fallback assumes inventory records are not deleted or reseeded while orders are being served, which is why `npm run seed` runs before traffic. LocalStack returned the image every time in the observed runs.
 
-A transaction conflict, throttling, a timeout, or a cancellation without usable reasons never produces `409`. The concurrency test prints which path explained each `409`, and whether LocalStack returned the item image.
-
-**How the test makes 500 requests truly concurrent.** Firing 500 `fetch()` calls at once opens 500 TCP connections in one burst. In the macOS test environment, that burst overflowed the listening socket's accept queue, which was capped at 128 connections (`kern.ipc.somaxconn = 128`). Only 128 requests were answered, and the rest failed with `ECONNRESET` before the API saw them. A bare `node:http` server with no app code showed the same limit, so the resets came from the test client's connection burst, not the API. The test therefore opens its 500 connections in batches, waiting until the server has accepted each batch, and only then writes all 500 requests at once, one per connection (raw HTTP/1.1, so no client pool can limit concurrency). The server records the peak number of requests in flight at once: 500 in the observed runs.
-
-**What the concurrency test shows, and what it doesn't.** It shows the observable consequences under heavy contention: exactly `stock` successes, every other request a confirmed `409`, no other outcomes, 100 distinct stored orders, and final counters of 100/100/0. A final read can't show every intermediate state. That part of the argument rests on each write being a single guarded atomic update.
+**How the test makes 500 requests truly concurrent.** On macOS, a burst of 500 connections overflows the accept queue (`kern.ipc.somaxconn = 128`). The test therefore pre-opens its connections in batches, waits until the server has accepted them, and then writes all 500 requests at once over raw HTTP/1.1. The server's measured peak of in-flight requests was 500.
 
 ---
 
-## Failure handling and the stranded-stock tradeoff
+## Order creation: one transaction
 
-The order is written *after* stock is reserved, with `PutItem` + `attribute_not_exists(orderId)`. The two writes aren't in one transaction, so the service has to decide what to do when the second one fails.
+| Action | Condition |
+|---|---|
+| `Update Inventory` × each distinct product: `available -= q`, `reserved += q` | `attribute_exists(productId) AND available >= :q` |
+| `Put Orders`, status `INVENTORY_RESERVED` | `attribute_not_exists(orderId)` |
+| `Put Outbox` `ORDER_CREATED`, with `pendingShard` | `attribute_not_exists(eventId)` |
+| `Put IdempotencyKeys` (only with a key) | `attribute_not_exists(keyHash) OR expiresAtEpochSeconds <= :cutoff` |
+
+Every identifier and value is fixed before the first send: `orderId`, `eventId`, timestamps, key expiry, claim cutoff and `ClientRequestToken`.
 
 | Situation | What the service does |
 |---|---|
-| Order write **definitely** failed (DynamoDB rejected it) | Releases the reservation once, logs the outcome, returns a sanitized `500` |
-| Order write **ambiguous** (timeout, connection reset, 5xx) | Strongly consistent read of the order. Returns `201` only if the stored order equals the one attempted. Otherwise it keeps the reservation, logs `reconcile: true` with `orderId` and products, and returns `500`. |
-| Reservation or release **ambiguous** | Never assumes either outcome. Logs `reconcile: true` and returns `500`. |
+| `TransactionConflict`, `TransactionInProgress`, throttling | Retries the **identical** request (same token and parameters) with full-jitter exponential backoff, up to `TX_MAX_ATTEMPTS` (8). When the budget runs out: `503` with `Retry-After`, cause logged. |
+| Reserve condition failed, stock confirmed | `409 INSUFFICIENT_STOCK`. With an idempotency key, the service first checks whether a concurrent request with the same key won. |
+| Idempotency condition failed | Reads the winning record: same body → `200` with the winner's order; different body → `422` |
+| Outcome unknown (timeout, connection reset, 5xx, unclassified error) | Strongly consistent read of the order. If it exists with identical creation fields → `201`. Otherwise checks the winning idempotency record. If still unknown → `500`, logged with `reconcile: true` and the `ClientRequestToken`. Nothing is released, and the attempt is never rebuilt with new identifiers. |
 
-Non-idempotent writes (single-item reserve and release, and the order `PutItem`) go through a DynamoDB client with `maxAttempts: 1`. That way the SDK never silently replays a timed-out decrement. Multi-item transactions use an explicit `ClientRequestToken`, so SDK retries of the same transaction are deduplicated by DynamoDB.
+Because nothing partial can commit, milestone 1's release-on-failure compensation was removed from the API path. The *stranded stock* case (a reservation without an order) can no longer occur. An unknown outcome means the whole order, its reservation and its event either all exist or none do.
 
-**Tradeoff:** when an outcome can't be proven, the service keeps the reservation. That can **strand stock** (units reserved for an order that doesn't exist) until someone reconciles it using the `reconcile: true` logs. The service writes an order only after its reservation has succeeded. This design accepts stranded stock to avoid overselling. Automated reconciliation is on the roadmap.
+---
+
+## Idempotency keys
+
+- Send `Idempotency-Key: <key>` on `POST /orders`. The key must be 8–128 characters from `[A-Za-z0-9._:-]`, such as a UUID; anything else gets `400 INVALID_IDEMPOTENCY_KEY`. Keys are global, not scoped per customer, so use random keys.
+- The table stores `SHA-256(key)`, never the raw key. Logs carry only a hash prefix.
+- The request fingerprint is a SHA-256 of the canonicalized **validated** input:
+  - `customerId`;
+  - lines aggregated by `productId` and sorted;
+  - no server fields.
+
+  Reordering lines or splitting a quantity across lines gives the same fingerprint.
+
+| Request | Response |
+|---|---|
+| First use of a key | `201` with the new order |
+| Same key, same fingerprint, key active | `200` with the **original** `orderId` and the order's **current** representation (for example, already `PAID`). Header `Idempotent-Replayed: true`. Nothing is reserved. |
+| Same key, different fingerprint, key active | `422 IDEMPOTENCY_KEY_REUSED` |
+| Same key after it expires | Treated as a new key |
+
+`expiresAt` / `expiresAtEpochSeconds` (24 h, `IDEMPOTENCY_TTL_HOURS`) is the deadline the application enforces. A key can be claimed only if it is absent or its deadline is at or before the attempt's fixed cutoff. DynamoDB TTL on `expiresAtEpochSeconds` only cleans up afterwards: TTL deletion can lag by hours, and correctness doesn't depend on it.
+
+---
+
+## Events: outbox, relay and delivery guarantees
+
+**Message format** (SQS body, JSON):
+
+```json
+{ "eventId": "<uuid>", "eventType": "ORDER_CREATED", "orderId": "<uuid>", "occurredAt": "<ISO-8601>",
+  "schemaVersion": 1, "payload": { "orderId": "...", "customerId": "...", "totalAmountCents": 3998, "items": [ ... ] } }
+```
+
+**Relay** (`npm run relay`, [`src/relay/outboxRelay.ts`](src/relay/outboxRelay.ts)):
+- A pending outbox record carries `pendingShard` (`P#0`…`P#3`, a hash of `eventId`), so only pending records appear in the sparse GSI `PendingByShard` (`pendingShard` + `occurredAt`).
+- The relay queries each shard with pagination and sends batches of at most 10.
+- For each entry SQS lists as **successful**, it runs `REMOVE pendingShard SET publishedAt` with the condition `attribute_exists(pendingShard)`. Failed entries stay pending and are retried on the next pass.
+
+**Guarantees:**
+- **Atomic intent:** an event exists if and only if its order exists (same transaction).
+- **At-least-once publication.** A relay crash between send and clear, or an eventually consistent index read, can send an event twice. The `eventId` is the same every time.
+- **Effectively-once processing.** The worker records each `eventId` in `ProcessedEvents` in the same transaction as the state change, and checks it before doing any work.
+- **No ordering guarantee** across events. Not needed today: there is one event per order.
+
+---
+
+## Payment worker (saga step)
+
+`npm run worker` ([`src/worker/paymentWorker.ts`](src/worker/paymentWorker.ts)) long-polls `order-events-queue` (up to 10 messages, `WaitTimeSeconds` 10, which fits inside the 30 s SQS request timeout) and, for each message:
+
+1. **Validates** the body with zod. An invalid body, an unknown `eventType` or an unknown `schemaVersion` is logged and **left unacked**, so SQS redrives it to the DLQ.
+2. **Deduplicates:** a consistent read of `ProcessedEvents[eventId]`. If the event is already there, the worker acks and stops; the gateway is never called.
+3. **Loads the order** with a consistent read. The persisted order is the source of truth for amount, customer and lines. If it is no longer `INVENTORY_RESERVED`, the worker acks.
+4. **Charges** through `PaymentGateway`, with idempotency key `order-<orderId>`.
+5. **Commits** one transaction (see [`src/repositories/saga.ts`](src/repositories/saga.ts)):
+   - **Approved:** `Put ProcessedEvents` (`attribute_not_exists(eventId)`) and `INVENTORY_RESERVED → PAID` with `paidAt` and `paymentReference`.
+   - **Declined:** `Put ProcessedEvents`, `INVENTORY_RESERVED → CANCELLED` with `cancelReason`, and for each line `reserved -= q, available += q` (guarded `reserved >= q`). The release commits only together with the status change and the event record, so stock is never released twice.
+6. **Deletes the message only after a committed outcome**, or after confirming one was already committed.
+
+| Failure | Behaviour |
+|---|---|
+| Duplicate delivery (sequential or concurrent) | No second effect. The `ProcessedEvents` or status condition fails, and the message is acked. |
+| Transient payment error | Not deleted. Visibility is set to `WORKER_RETRY_DELAY_SECONDS`, and the retry uses the same payment key. |
+| Payment succeeded, saga write failed (contention, error) | Not deleted. On redelivery the gateway receives the **same key** and returns the same outcome and reference: one payment effect, one transition. **A real provider must honour idempotency keys** for this to hold; Stripe-style APIs do. |
+| Saga write ambiguous (timeout) | Consistent read of `ProcessedEvents`. The message is deleted only if the commit is visible; otherwise it is left for redelivery. |
+| Slow processing | A heartbeat extends visibility every `visibility/2` seconds, for at most `WORKER_MAX_PROCESSING_SECONDS`. After that, a stuck message becomes visible again. |
+| Poison message | Received 5 times, then moved to `order-events-dlq` by SQS. **Redrive changes no order state and releases no stock.** The order stays `INVENTORY_RESERVED` until an operator acts on the dead letter. |
+
+The `SimulatedPaymentGateway` is deterministic:
+- it declines when `totalAmountCents > PAYMENT_DECLINE_ABOVE_CENTS` or `customerId` starts with `decline-`;
+- for `flaky-` customers it throws a transient error on the **first delivery** (`ApproximateReceiveCount == 1`), so the behaviour survives a worker restart;
+- otherwise it approves, with reference `sim_<sha256(key)>`, and remembers each key's outcome the way a real provider would.
+
+Logs for each event include `eventId`, `orderId` and `receiveCount`.
+
+---
+
+## Tables and queues
+
+| Resource | Key | Purpose |
+|---|---|---|
+| `Inventory` | `productId` | Counters: `stock`, `available`, `reserved`, `priceCents` |
+| `Orders` | `orderId` | Order and saga status |
+| `Outbox` | `eventId`; GSI `PendingByShard` (`pendingShard`, `occurredAt`), sparse | Events awaiting publication, plus `publishedAt` for those already published |
+| `IdempotencyKeys` | `keyHash`; TTL on `expiresAtEpochSeconds` | `requestHash`, `orderId`, `expiresAt` |
+| `ProcessedEvents` | `eventId` | The worker's record of each consumed event and its outcome |
+| `order-events-queue` | | Visibility timeout 30 s; RedrivePolicy `maxReceiveCount=5` → DLQ |
+| `order-events-dlq` | | Dead letters, retained 14 days |
+
+`scripts/localstack-init.sh` creates all of these idempotently. When the queue already exists, it re-applies the queue attributes, so an older environment picks up the DLQ.
+
+Orders created by milestone 1 remain readable: the saga fields are optional. They have no outbox events, and none are backfilled.
 
 ---
 
 ## Getting started
 
-These steps, followed by `npm run typecheck`, `npm run build` and `npm test` (92 tests, 0 skipped), passed from a fresh `git clone` of commit `655f73e`, using an isolated LocalStack 4.4.0 instance with port overrides. See [Observed results](#observed-results-localstack-440).
-
-Prerequisites: **Node.js >= 20.12** (it uses native `.env` loading) and **Docker** with Compose.
+Prerequisites: **Node.js >= 20.12** and **Docker** with Compose.
 
 ```bash
 git clone <this-repo> && cd event-driven-order-engine
-npm ci                     # install exact locked dependencies
+npm ci
 
 cp .env.example .env       # optional: the defaults already match LocalStack
-docker compose up -d       # LocalStack: the init hook creates the Inventory and Orders tables and order-events-queue
+docker compose up -d       # LocalStack; the init hook creates the tables and queues above
 npm run seed               # reset local inventory. Run this BEFORE serving traffic.
-npm run dev                # API on http://localhost:3000 (tsx watch)
+
+npm run dev                # API on http://localhost:3000
+npm run relay              # in a second terminal: outbox -> SQS
+npm run worker             # in a third terminal: payment saga step
 ```
 
-`npm run seed` overwrites `stock`, `reserved` and `available` for the sample products (`FLASH-001`: 100 units at $19.99, `WIDGET-002`, `GADGET-003`). Running it while orders are in flight would discard their reservations. It refuses to run against anything but a local LocalStack endpoint.
-
-Create and fetch an order (in another terminal):
+If your LocalStack container was created before milestone 2, recreate it so the init hook adds the new tables and queues: `docker compose down && docker compose up -d && npm run seed`. LocalStack keeps data in memory here.
 
 ```bash
 curl -s -X POST http://localhost:3000/orders \
-  -H 'content-type: application/json' \
+  -H 'content-type: application/json' -H 'Idempotency-Key: 6f1c2a9e-checkout-0001' \
   -d '{"customerId":"cust-1","items":[{"productId":"FLASH-001","quantity":2}]}'
-# 201 {"orderId":"<uuid>","customerId":"cust-1","items":[{"productId":"FLASH-001","quantity":2,"unitPriceCents":1999}],
-#      "totalAmountCents":3998,"status":"INVENTORY_RESERVED","createdAt":"...","updatedAt":"..."}
+# 201 {"orderId":"<uuid>", ..., "status":"INVENTORY_RESERVED", ...}
+# Repeating the same request returns 200 with the same orderId.
 
 curl -s http://localhost:3000/orders/<uuid>
-# 200 with the same order, or 404 {"error":"ORDER_NOT_FOUND"}
+# A moment later: "status":"PAID","paymentReference":"sim_...". Use customerId "decline-1" to see CANCELLED.
 ```
 
 Run the checks (LocalStack must be running for the integration tests):
 
 ```bash
 npm run typecheck
-npm test                   # unit + integration (includes the 500-request concurrency test)
+npm test                   # unit + integration
 npm run test:unit          # no LocalStack needed
 npm run test:integration
 ```
 
-Other scripts: `npm run build` compiles `src/` to `dist/`. `npm start` builds, then runs `node dist/server.js`. Logs are JSON (Pino). For readable local logs, run `npm run dev | npx pino-pretty`.
+`npm run build` compiles `src/` to `dist/`, and `npm start` runs the built API. The relay and worker handle SIGINT/SIGTERM by finishing the in-flight batch (the worker also waits for its current long poll, at most `WORKER_WAIT_TIME_SECONDS`) and then exiting. Logs are JSON (Pino); pipe them through `npx pino-pretty` to read them.
 
 ### Configuration
 
-`src/config.ts` reads `process.env`. If a `.env` file exists in the working directory, it is loaded first with Node's `process.loadEnvFile`. Variables already set in your shell take precedence over `.env`.
+All configuration goes through [`src/config.ts`](src/config.ts) (zod-validated). See [`.env.example`](.env.example) for every variable and its default. A `.env` file is loaded with Node's `process.loadEnvFile`, and shell variables take precedence.
 
 | Variable | Default | Notes |
 |---|---|---|
-| `AWS_ENDPOINT` | `http://localhost:4566` | Set to `aws` to use **real AWS** (no endpoint override) |
-| `AWS_REGION` | `us-east-1` | |
-| `INVENTORY_TABLE` / `ORDERS_TABLE` | `Inventory` / `Orders` | Match `scripts/localstack-init.sh` |
-| `ORDER_EVENTS_QUEUE` | `order-events-queue` | Not used until milestone 2 |
-| `PORT` | `3000` | |
-| `DYNAMODB_REQUEST_TIMEOUT_MS` | `10000` | Per-attempt timeout. A timed-out write is treated as ambiguous. |
-| `LOG_LEVEL` | `info` | Pino level |
+| `AWS_ENDPOINT` | `http://localhost:4566` | Set to `aws` to use **real AWS** with the default credential chain |
+| `INVENTORY_TABLE`, `ORDERS_TABLE`, `OUTBOX_TABLE`, `IDEMPOTENCY_TABLE`, `PROCESSED_EVENTS_TABLE` | `Inventory`, `Orders`, `Outbox`, `IdempotencyKeys`, `ProcessedEvents` | Match `scripts/localstack-init.sh` |
+| `ORDER_EVENTS_QUEUE`, `ORDER_EVENTS_DLQ` | `order-events-queue`, `order-events-dlq` | |
+| `IDEMPOTENCY_TTL_HOURS` | `24` | Logical key lifetime |
+| `TX_MAX_ATTEMPTS`, `TX_BASE_DELAY_MS`, `TX_MAX_DELAY_MS` | `8`, `25`, `1000` | Transaction retry budget (full jitter) |
+| `OUTBOX_PENDING_SHARDS` | `4` | Partitions of the pending index |
+| `RELAY_POLL_INTERVAL_MS`, `RELAY_PAGE_SIZE` | `1000`, `100` | |
+| `WORKER_WAIT_TIME_SECONDS`, `WORKER_VISIBILITY_TIMEOUT_SECONDS`, `WORKER_RETRY_DELAY_SECONDS`, `WORKER_MAX_PROCESSING_SECONDS` | `10`, `30`, `5`, `120` | The long poll + 5 s must fit within `SQS_REQUEST_TIMEOUT_MS` (`30000`) |
+| `PAYMENT_DECLINE_ABOVE_CENTS` | `100000` | Simulated gateway threshold |
+| `PORT`, `DYNAMODB_REQUEST_TIMEOUT_MS`, `LOG_LEVEL` | `3000`, `10000`, `info` | |
 
-Dummy `test` credentials are used **only** when the endpoint host is `localhost`, `127.0.0.1`, `::1` or `localstack`. With `AWS_ENDPOINT=aws` (or any other endpoint), the SDK's default credential provider chain is used: environment variables, shared config/SSO, or an instance/task role. Because an unset `AWS_ENDPOINT` means LocalStack, you have to opt in to real AWS explicitly.
-
-### Resetting local data
-
-LocalStack here keeps data in memory. If you see a `MALFORMED_INVENTORY` error in the logs (for example, an item written before `available` existed), reset and reseed:
-
-```bash
-docker compose down && docker compose up -d && npm run seed
-```
-
-If `npm run seed` reports a missing table, check `docker logs order_engine_localstack` for the init hook's output. LocalStack runs `scripts/localstack-init.sh` directly, so the file must be executable. Git records it as mode `100755` (it was originally committed as `100644`), and the fresh clone of commit `655f73e` checked it out as executable. A `Permission denied` there means the file isn't executable in your checkout. Run `chmod +x scripts/localstack-init.sh`, then recreate the container.
+Dummy `test` credentials are used **only** when the endpoint host is `localhost`, `127.0.0.1`, `::1` or `localstack`.
 
 ---
 
@@ -165,55 +297,80 @@ If `npm run seed` reports a missing table, check `docker logs order_engine_local
 
 | Request | Responses |
 |---|---|
-| `POST /orders` `{ customerId, items: [{ productId, quantity }] }` | `201` order (with `Location` header) · `400` `VALIDATION_ERROR` with Zod `issues`, `MALFORMED_JSON`, `TOO_MANY_ITEMS`, `AMOUNT_OVERFLOW` · `404` `PRODUCT_NOT_FOUND` · `409` `{ "error": "INSUFFICIENT_STOCK", "productId": "..." }` · `503` inventory contention (retryable) · `500` `{ "error": "INTERNAL_ERROR", "requestId" }` |
-| `GET /orders/:id` | `200` order · `404` |
+| `POST /orders` `{ customerId, items: [{ productId, quantity }] }`, optional `Idempotency-Key` header | `201` new order (with `Location`) · `200` idempotent replay · `400` `VALIDATION_ERROR`, `MALFORMED_JSON`, `TOO_MANY_ITEMS` (> 97 distinct products), `AMOUNT_OVERFLOW`, `INVALID_IDEMPOTENCY_KEY` · `404` `PRODUCT_NOT_FOUND` · `409` `{ "error": "INSUFFICIENT_STOCK", "productId" }` · `422` `IDEMPOTENCY_KEY_REUSED` · `503` contention, retryable, with `Retry-After` · `500` `{ "error": "INTERNAL_ERROR", "requestId" }` |
+| `GET /orders/:id` | `200` order with its current status · `404` |
 
-The server sets `orderId` (`crypto.randomUUID()`), timestamps, unit prices (from inventory), totals (integer cents), and `status: INVENTORY_RESERVED`. Clients can't send any of them. Every response carries an `X-Request-Id`, and every log line for the request includes `requestId` (plus `orderId` once one exists).
+The server sets `orderId`, timestamps, unit prices (taken from inventory), totals (integer cents) and status; clients can't send any of them. Every response carries an `X-Request-Id`, and every log line for the request includes `requestId` (plus `orderId` once one exists).
 
 ---
 
 ## Project structure
 
 ```
-event-driven-order-engine/
-├── docker-compose.yml            # LocalStack (SQS, DynamoDB) + init hook
-├── .env.example                  # Configuration defaults
-├── package.json / tsconfig*.json # Scripts; strict TS (tsconfig.build.json emits src/ to dist/)
-├── vitest.config.ts              # "unit" and "integration" test projects
-├── scripts/
-│   ├── localstack-init.sh        # Idempotent table/queue creation inside LocalStack
-│   ├── seed.ts                   # npm run seed (LocalStack only)
-│   └── seedData.ts               # Sample products + seedInventory(), shared with tests
-├── src/
-│   ├── app.ts                    # createApp(): routes, request context, central error mapping
-│   ├── server.ts                 # Wires config, clients, repositories; listens on PORT
-│   ├── config.ts                 # Env + .env loading, LocalStack vs real AWS
-│   ├── logger.ts                 # Pino
-│   ├── errors.ts                 # Typed domain errors
-│   ├── aws/clients.ts            # Document Clients (default retries / maxAttempts: 1)
-│   ├── domain/orderMath.ts       # Duplicate aggregation, limits, overflow-safe totals
-│   ├── repositories/
-│   │   ├── inventory.ts          # getPrices, reserve, release (guarded updates / transactions)
-│   │   ├── orders.ts             # create (conditional put), get (optionally consistent)
-│   │   └── dynamoErrors.ts       # Definite vs ambiguous write-failure classification
-│   ├── services/orderService.ts  # Reserve -> write -> compensate / reconcile policy
-│   ├── events/publisher.ts       # OrderEventsPublisher (no-op until milestone 2)
-│   └── types/index.ts            # Zod schemas: orders, inventory, events
-└── test/
-    ├── unit/                     # No external dependencies
-    └── integration/              # LocalStack: isolated tables per test file
+src/
+├── app.ts, server.ts             # HTTP API (createApp) and its process
+├── bin/relay.ts, bin/worker.ts   # npm run relay / npm run worker (graceful shutdown)
+├── config.ts, logger.ts, errors.ts
+├── aws/clients.ts                # DynamoDB (default / no-retry) and SQS clients
+├── domain/orderMath.ts           # Line aggregation, 97-product limit, overflow-safe totals
+├── domain/events.ts              # ORDER_CREATED outbox record, shards, SQS envelope
+├── repositories/
+│   ├── orderCreation.ts          # The single creation transaction + cancellation mapping
+│   ├── transactions.ts           # Bounded, jittered retries of an identical TransactWriteItems
+│   ├── inventoryActions.ts       # Guarded reserve/release actions, condition-failure diagnosis
+│   ├── idempotency.ts            # Key format, hashing, canonical request hash, record reads
+│   ├── saga.ts                   # PAID / CANCELLED+release transactions, ProcessedEvents
+│   ├── inventory.ts, orders.ts   # Reads
+│   └── dynamoErrors.ts           # Definite vs ambiguous failure classification
+├── services/orderService.ts      # Create / replay / resolve-unknown-outcome policy
+├── relay/outboxRelay.ts          # Polling relay
+├── worker/paymentWorker.ts       # Saga payment step
+├── payments/paymentGateway.ts    # PaymentGateway + deterministic simulator
+└── types/index.ts                # Zod schemas: orders, inventory, events, idempotency
+test/unit/                        # No external dependencies
+test/integration/                 # LocalStack: per-test-file tables and queues
+scripts/localstack-init.sh        # Idempotent tables, TTL, queues, DLQ redrive
 ```
+
+---
+
+## Design decisions and tradeoffs
+
+**Single transaction, not reserve-then-compensate.** Milestone 1 reserved stock first, then wrote the order and released the stock if that write failed. It worked, but an ambiguous failure could strand stock, and the compensation path was the most complex code in the service. Folding the reservation, the order, the outbox event and the idempotency claim into one `TransactWriteItems` removes partial states entirely: there is nothing to compensate, and unknown outcomes are all-or-nothing. The costs:
+- **The 100-action limit.** Three actions are fixed, so an order can hold at most **97 distinct products**. That is fine for a storefront cart; larger orders would need splitting.
+- **Contention.** Transactions on a hot item can be cancelled with `TransactionConflict`. They are retried with bounded, jittered backoff and never reported as out-of-stock.
+
+LocalStack never produced conflicts in testing, so that path is unit-tested only (see the open risks below).
+
+**Outbox + polling relay, not DynamoDB Streams.** Polling a sparse GSI is easy to run locally, easy to test (crash windows, mixed batch results) and easy to reason about: a record is pending until SQS accepted it. The costs:
+- Polling latency (`RELAY_POLL_INTERVAL_MS`) and read cost while idle.
+- GSI reads are eventually consistent, so an already-published record can be re-sent. That is absorbed by the consumer.
+
+Pending records are spread over 4 shards so the index has no single hot partition key. A Streams + Lambda relay would cut both latency and idle cost; it is on the roadmap.
+
+**Idempotency records in DynamoDB, with TTL as cleanup only.** The key record is written in the same transaction as the order, so a key can never point to an order that doesn't exist, and concurrent duplicates are decided by the condition, not by a read-then-write race. The application enforces expiry itself, because TTL deletion may lag. Storing a body fingerprint is what allows `422` on misuse instead of silently returning a different order.
+
+**At-least-once + idempotent consumer, not exactly-once.** SQS standard queues deliver at least once, and the relay can also re-send. Rather than chase end-to-end exactly-once delivery, each consumer effect is guarded by:
+- `ProcessedEvents(eventId)`, written atomically with the state change;
+- conditional status transitions;
+- a stable payment idempotency key, so even "charged but not recorded" converges to a single payment.
+
+FIFO queues would add ordering and 5-minute deduplication, but cost throughput and still wouldn't cover a relay that re-sends after 5 minutes.
+
+**DLQ policy.** After 5 receives (`maxReceiveCount=5`, 30 s visibility), a message moves to `order-events-dlq`, which is retained for 14 days. The worker never deletes a message it couldn't process, so invalid payloads, unknown event types and repeated failures all end up there rather than being dropped. Moving to the DLQ is deliberately **not** a business decision: it doesn't cancel the order or release stock, because a poison message says nothing about whether the customer should pay. The order waits in `INVENTORY_RESERVED` for an operator or the reconciliation job. Transient payment failures use a short visibility delay, so they retry quickly and only reach the DLQ if they persist.
 
 ---
 
 ## Roadmap
 
-- **Milestone 2: events.** Publish `ORDER_CREATED` to SQS through a **transactional outbox** (order and outbox record written in one transaction), and add an SQS **worker** that consumes it.
-- **Saga.** Payment and fulfillment steps with compensating actions (release inventory on payment failure, `CANCELLED` status).
-- **Dead-letter queue** for poison messages, with redrive.
-- **Idempotency keys** on `POST /orders`, so a client retry after a timeout doesn't reserve twice. Idempotent worker processing.
-- **Reconciliation job** that finds reservations without a matching order (the `reconcile: true` log entries) and releases them.
-- Price snapshot inside the reservation transaction (today, a price change between lookup and reservation is accepted).
+- **Streams-based relay** (DynamoDB Streams → Lambda → SQS) to replace polling.
+- **Reconciliation job:**
+  - resolve creation attempts logged with `reconcile: true`;
+  - act on dead-lettered events;
+  - cancel `INVENTORY_RESERVED` orders that never got paid.
+- **Fulfillment and shipping steps** of the saga, after `PAID`.
+- **Price snapshot** inside the creation transaction. Today, a price change between lookup and reservation is accepted.
+- **AWS deployment with IaC** (CDK or Terraform): tables, GSI, TTL, queues, DLQ, alarms on DLQ depth.
 
 ---
 
