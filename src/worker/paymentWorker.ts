@@ -22,6 +22,7 @@ import {
   type SagaRepository,
 } from '../repositories/saga';
 import { OrderEventEnvelopeSchema, type OrderEventEnvelope } from '../types';
+import { describeIssues } from '../validation';
 
 /**
  * What happened to one message. Only outcomes marked "ack" delete it; everything else leaves it
@@ -40,11 +41,22 @@ export type MessageOutcome =
 const ACK: ReadonlySet<MessageOutcome> = new Set(['paid', 'cancelled', 'duplicate', 'stale']);
 const LooseEnvelope = z.object({ eventId: z.unknown(), eventType: z.unknown(), orderId: z.unknown() }).partial();
 
+/** Max length of any value copied from an invalid message into a log line. */
+const MAX_LOGGED_VALUE_CHARS = 100;
+
+/** A field from an untrusted message, logged only if it is a short string. */
+const loggable = (value: unknown): string | undefined =>
+  typeof value === 'string' && value.length <= MAX_LOGGED_VALUE_CHARS ? value : undefined;
+
 export type ParsedMessage =
   | { readonly ok: true; readonly event: OrderEventEnvelope }
-  | { readonly ok: false; readonly reason: string; readonly eventId?: unknown; readonly orderId?: unknown };
+  | { readonly ok: false; readonly reason: string; readonly eventId?: string; readonly orderId?: string };
 
-/** Validates a message body. Unknown event types and schema versions are rejected, not guessed. */
+/**
+ * Validates a message body. Unknown event types and schema versions are rejected, not guessed.
+ * The rejection reason is size-capped (a few issues, a bounded length), and only short string ids
+ * are echoed, so an oversized or hostile message cannot produce an oversized log line.
+ */
 export function parseMessageBody(body: string | undefined): ParsedMessage {
   let json: unknown;
   try {
@@ -55,11 +67,14 @@ export function parseMessageBody(body: string | undefined): ParsedMessage {
   const parsed = OrderEventEnvelopeSchema.safeParse(json);
   if (parsed.success) return { ok: true, event: parsed.data };
   const loose = LooseEnvelope.safeParse(json);
-  const ids = loose.success ? { eventId: loose.data.eventId, orderId: loose.data.orderId } : {};
+  const eventId = loose.success ? loggable(loose.data.eventId) : undefined;
+  const orderId = loose.success ? loggable(loose.data.orderId) : undefined;
+  const ids = { ...(eventId !== undefined ? { eventId } : {}), ...(orderId !== undefined ? { orderId } : {}) };
   if (loose.success && loose.data.eventType !== 'ORDER_CREATED') {
-    return { ok: false, reason: `unknown event type ${JSON.stringify(loose.data.eventType)}`, ...ids };
+    const type = loggable(loose.data.eventType);
+    return { ok: false, reason: `unknown event type ${type !== undefined ? JSON.stringify(type) : '(not a short string)'}`, ...ids };
   }
-  return { ok: false, reason: `invalid envelope: ${parsed.error.issues.map((i) => `${i.path.join('.')} ${i.message}`).join('; ')}`, ...ids };
+  return { ok: false, reason: `invalid envelope: ${describeIssues(parsed.error.issues)}`, ...ids };
 }
 
 export interface PaymentWorkerDeps {

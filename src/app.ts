@@ -15,6 +15,7 @@ import type { InventoryRepository } from './repositories/inventory';
 import type { OrderCreationWriter } from './repositories/orderCreation';
 import type { OrdersRepository } from './repositories/orders';
 import { OrderService } from './services/orderService';
+import { boundIssues } from './validation';
 import { CreateOrderInputSchema } from './types';
 
 declare global {
@@ -41,7 +42,7 @@ export interface AppDeps {
 }
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
-const OrderIdParamSchema = z.string().uuid();
+const OrderIdParamSchema = z.uuid();
 
 /** Builds the Express app without binding a port (src/server.ts listens; tests use port 0). */
 export function createApp(deps: AppDeps): Express {
@@ -63,7 +64,9 @@ export function createApp(deps: AppDeps): Express {
     }
     const parsed = CreateOrderInputSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
+      // Bounded: at most MAX_RESPONSE_ISSUES issues, each size-capped; issuesOmitted counts the rest.
+      const { issues, omitted } = boundIssues(parsed.error.issues);
+      res.status(400).json({ error: 'VALIDATION_ERROR', issues, ...(omitted > 0 ? { issuesOmitted: omitted } : {}) });
       return;
     }
     try {

@@ -11,13 +11,49 @@ export const DYNAMODB_TRANSACTION_ITEM_LIMIT = 100;
  */
 export const MAX_DISTINCT_PRODUCTS_PER_ORDER = DYNAMODB_TRANSACTION_ITEM_LIMIT - 3;
 
+/**
+ * Upper bound on RAW line items in a request body, checked before any line is validated. This is a
+ * different limit from MAX_DISTINCT_PRODUCTS_PER_ORDER: duplicate productIds are aggregated after
+ * validation, and the distinct-product count is enforced separately (TOO_MANY_ITEMS). It is set to
+ * the same value today, so every request that passes it also fits the transaction.
+ */
+export const MAX_LINE_ITEMS_PER_REQUEST = MAX_DISTINCT_PRODUCTS_PER_ORDER;
+
+/** Missing values keep the short "Required" message; other type errors use the given message. */
+const requiredOr = (message?: string) => ({
+  error: (issue: { input?: unknown }) => (issue.input === undefined ? 'Required' : message),
+});
+
+/**
+ * An array whose length is checked BEFORE its elements are validated. If the length is out of
+ * range, the result is a single issue and no element is parsed, so an oversized array cannot
+ * produce one issue per element.
+ */
+const boundedArray = <T extends z.ZodType>(
+  element: T,
+  bounds: { min: number; minMessage?: string; max: number; maxMessage?: string },
+) =>
+  z
+    .array(z.unknown(), requiredOr())
+    .min(bounds.min, bounds.minMessage)
+    .max(bounds.max, bounds.maxMessage)
+    .pipe(z.array(element));
+
 /** A non-negative integer that JavaScript can represent exactly (money in cents, counters). */
 const safeNonNegativeInt = (label: string) =>
   z
-    .number({ invalid_type_error: `${label} must be a number` })
-    .int(`${label} must be an integer`)
-    .nonnegative(`${label} cannot be negative`)
-    .max(Number.MAX_SAFE_INTEGER, `${label} exceeds the maximum safe integer`);
+    .number(requiredOr(`${label} must be a number`))
+    // Zod 4's int() accepts only safe integers, so it also reports values beyond
+    // Number.MAX_SAFE_INTEGER (as too_big / too_small). One message per case keeps a single issue.
+    .int({
+      error: (issue) =>
+        issue.code === 'too_big'
+          ? `${label} exceeds the maximum safe integer`
+          : issue.code === 'too_small'
+            ? `${label} is below the minimum safe integer`
+            : `${label} must be an integer`,
+    })
+    .nonnegative(`${label} cannot be negative`);
 
 const safePositiveInt = (label: string) =>
   safeNonNegativeInt(label).min(1, `${label} must be an integer greater than zero`);
@@ -32,37 +68,38 @@ export const OrderStatusSchema = z.enum([
 ]);
 export type OrderStatus = z.infer<typeof OrderStatusSchema>;
 
-export const OrderItemSchema = z
-  .object({
-    productId: z.string().min(1, 'Product identifier is required'),
-    quantity: safePositiveInt('Quantity'),
-    unitPriceCents: safePositiveInt('Unit price (cents)'),
-  })
-  .strict();
+export const OrderItemSchema = z.strictObject({
+  productId: z.string(requiredOr()).min(1, 'Product identifier is required'),
+  quantity: safePositiveInt('Quantity'),
+  unitPriceCents: safePositiveInt('Unit price (cents)'),
+});
 export type OrderItem = z.infer<typeof OrderItemSchema>;
+
+const isoTimestamp = () => z.iso.datetime({ error: 'Must be ISO 8601 UTC timestamp' });
 
 /**
  * Persisted order entity in DynamoDB (partition key: orderId, a server-generated UUID).
  * Timestamps are ISO 8601 UTC strings. Money is stored as integer cents to avoid
  * floating-point rounding.
+ *
+ * `items` is deliberately not length-bounded here: this schema reads stored data, and orders
+ * written by milestone 1 may hold up to 100 lines.
  */
-export const OrderSchema = z
-  .object({
-    orderId: z.string().uuid(),
-    customerId: z.string().min(1),
-    items: z.array(OrderItemSchema).min(1, 'Order must contain at least one line item'),
-    totalAmountCents: safePositiveInt('Total amount (cents)'),
-    status: OrderStatusSchema,
-    createdAt: z.string().datetime({ message: 'Must be ISO 8601 UTC timestamp' }),
-    updatedAt: z.string().datetime({ message: 'Must be ISO 8601 UTC timestamp' }),
-    // Set by the payment step of the saga (worker). Absent on INVENTORY_RESERVED orders and on
-    // orders created before milestone 2.
-    paidAt: z.string().datetime().optional(),
-    paymentReference: z.string().min(1).optional(),
-    cancelledAt: z.string().datetime().optional(),
-    cancelReason: z.string().min(1).optional(),
-  })
-  .strict();
+export const OrderSchema = z.strictObject({
+  orderId: z.uuid(),
+  customerId: z.string().min(1),
+  items: z.array(OrderItemSchema).min(1, 'Order must contain at least one line item'),
+  totalAmountCents: safePositiveInt('Total amount (cents)'),
+  status: OrderStatusSchema,
+  createdAt: isoTimestamp(),
+  updatedAt: isoTimestamp(),
+  // Set by the payment step of the saga (worker). Absent on INVENTORY_RESERVED orders and on
+  // orders created before milestone 2.
+  paidAt: z.iso.datetime().optional(),
+  paymentReference: z.string().min(1).optional(),
+  cancelledAt: z.iso.datetime().optional(),
+  cancelReason: z.string().min(1).optional(),
+});
 export type Order = z.infer<typeof OrderSchema>;
 
 /** Fields fixed when the order is created; later saga steps never change them. */
@@ -76,23 +113,22 @@ export type OrderCreationFields = Pick<
  * (orderId, status, prices, totals, timestamps) is rejected with 400 instead of silently ignored.
  * Duplicate productIds are allowed here and aggregated before reservation.
  */
-export const CreateOrderItemInputSchema = z
-  .object({
-    productId: z.string().min(1, 'Product identifier is required').max(256),
-    quantity: safePositiveInt('Quantity'),
-  })
-  .strict();
+export const CreateOrderItemInputSchema = z.strictObject({
+  productId: z.string(requiredOr()).min(1, 'Product identifier is required').max(256),
+  quantity: safePositiveInt('Quantity'),
+});
 export type CreateOrderItemInput = z.infer<typeof CreateOrderItemInputSchema>;
 
-export const CreateOrderInputSchema = z
-  .object({
-    customerId: z.string().min(1, 'Customer identifier is required').max(256),
-    items: z
-      .array(CreateOrderItemInputSchema)
-      .min(1, 'At least one item is required')
-      .max(MAX_DISTINCT_PRODUCTS_PER_ORDER, `At most ${MAX_DISTINCT_PRODUCTS_PER_ORDER} line items are allowed`),
-  })
-  .strict();
+export const CreateOrderInputSchema = z.strictObject({
+  customerId: z.string(requiredOr()).min(1, 'Customer identifier is required').max(256),
+  // The raw line count is checked before any line is validated (see boundedArray).
+  items: boundedArray(CreateOrderItemInputSchema, {
+    min: 1,
+    minMessage: 'At least one item is required',
+    max: MAX_LINE_ITEMS_PER_REQUEST,
+    maxMessage: `At most ${MAX_LINE_ITEMS_PER_REQUEST} line items are allowed`,
+  }),
+});
 export type CreateOrderInput = z.infer<typeof CreateOrderInputSchema>;
 
 /**
@@ -111,7 +147,7 @@ export const InventorySchema = z
     reserved: safeNonNegativeInt('Reserved units'),
     available: safeNonNegativeInt('Available units'),
     priceCents: safePositiveInt('Price (cents)'),
-    updatedAt: z.string().datetime({ message: 'Must be ISO 8601 UTC timestamp' }),
+    updatedAt: isoTimestamp(),
   })
   .refine((inv) => inv.available + inv.reserved === inv.stock, {
     message: 'Inventory invariant violated: available + reserved must equal stock',
@@ -124,16 +160,14 @@ export type Inventory = z.infer<typeof InventorySchema>;
  * `expiresAtEpochSeconds` is the logical deadline used by the application AND the DynamoDB TTL
  * attribute; TTL deletion is only cleanup and may lag by hours.
  */
-export const IdempotencyRecordSchema = z
-  .object({
-    keyHash: z.string().regex(/^[0-9a-f]{64}$/),
-    requestHash: z.string().regex(/^[0-9a-f]{64}$/),
-    orderId: z.string().uuid(),
-    createdAt: z.string().datetime(),
-    expiresAt: z.string().datetime(),
-    expiresAtEpochSeconds: safePositiveInt('expiresAtEpochSeconds'),
-  })
-  .strict();
+export const IdempotencyRecordSchema = z.strictObject({
+  keyHash: z.string().regex(/^[0-9a-f]{64}$/),
+  requestHash: z.string().regex(/^[0-9a-f]{64}$/),
+  orderId: z.uuid(),
+  createdAt: z.iso.datetime(),
+  expiresAt: z.iso.datetime(),
+  expiresAtEpochSeconds: safePositiveInt('expiresAtEpochSeconds'),
+});
 export type IdempotencyRecord = z.infer<typeof IdempotencyRecordSchema>;
 
 /**
@@ -144,27 +178,25 @@ export const ORDER_EVENT_SCHEMA_VERSION = 1;
 export const OrderEventTypeSchema = z.enum(['ORDER_CREATED']);
 export type OrderEventType = z.infer<typeof OrderEventTypeSchema>;
 
-export const OrderCreatedPayloadSchema = z
-  .object({
-    orderId: z.string().uuid(),
-    customerId: z.string().min(1),
-    totalAmountCents: safePositiveInt('Total amount (cents)'),
-    items: z.array(OrderItemSchema).min(1),
-  })
-  .strict();
+export const OrderCreatedPayloadSchema = z.strictObject({
+  orderId: z.uuid(),
+  customerId: z.string().min(1),
+  totalAmountCents: safePositiveInt('Total amount (cents)'),
+  // Events come only from orders created by milestone 2, which hold at most
+  // MAX_DISTINCT_PRODUCTS_PER_ORDER (aggregated) lines. Checked before the lines are validated.
+  items: boundedArray(OrderItemSchema, { min: 1, max: MAX_DISTINCT_PRODUCTS_PER_ORDER }),
+});
 export type OrderCreatedPayload = z.infer<typeof OrderCreatedPayloadSchema>;
 
 /** The SQS message body. Delivery is at-least-once: the same eventId may arrive more than once. */
-export const OrderEventEnvelopeSchema = z
-  .object({
-    eventId: z.string().uuid(),
-    eventType: OrderEventTypeSchema,
-    orderId: z.string().uuid(),
-    occurredAt: z.string().datetime(),
-    schemaVersion: z.literal(ORDER_EVENT_SCHEMA_VERSION),
-    payload: OrderCreatedPayloadSchema,
-  })
-  .strict();
+export const OrderEventEnvelopeSchema = z.strictObject({
+  eventId: z.uuid(),
+  eventType: OrderEventTypeSchema,
+  orderId: z.uuid(),
+  occurredAt: z.iso.datetime(),
+  schemaVersion: z.literal(ORDER_EVENT_SCHEMA_VERSION),
+  payload: OrderCreatedPayloadSchema,
+});
 export type OrderEventEnvelope = z.infer<typeof OrderEventEnvelopeSchema>;
 
 /**
@@ -173,8 +205,9 @@ export type OrderEventEnvelope = z.infer<typeof OrderEventEnvelopeSchema>;
  * The relay removes `pendingShard` (and sets publishedAt) after SQS confirms the send, which
  * drops the record out of the index.
  */
-export const OutboxRecordSchema = OrderEventEnvelopeSchema.extend({
+export const OutboxRecordSchema = z.strictObject({
+  ...OrderEventEnvelopeSchema.shape,
   pendingShard: z.string().min(1).optional(),
-  publishedAt: z.string().datetime().optional(),
-}).strict();
+  publishedAt: z.iso.datetime().optional(),
+});
 export type OutboxRecord = z.infer<typeof OutboxRecordSchema>;

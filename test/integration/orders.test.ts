@@ -94,6 +94,21 @@ describe.skipIf(!inject('localstackReachable'))('orders API against LocalStack',
     expect(res.body).toEqual({ error: 'INTERNAL_ERROR', requestId: expect.any(String) });
   });
 
+  it('accepts 97 distinct products with an Idempotency-Key: a 100-action transaction commits', async () => {
+    const products = Array.from({ length: 97 }, (_, i) => ({ productId: pid(`LIMIT-${i}`), stock: 2, priceCents: 10 }));
+    await h.seed(products);
+    const res = await postOrder(
+      base,
+      { customerId: 'c-limit', items: products.map((p) => ({ productId: p.productId, quantity: 1 })) },
+      { 'Idempotency-Key': `limit-${randomUUID()}` },
+    );
+    expect(res.status).toBe(201);
+    expect((res.body['items'] as unknown[]).length).toBe(97);
+    for (const p of products) expect(await h.readInventory(p.productId)).toMatchObject({ reserved: 1, available: 1 });
+    const outbox = (await h.scanAll(h.tables.outbox)).filter((r) => r['orderId'] === res.body['orderId']);
+    expect(outbox).toHaveLength(1);
+  });
+
   describe('atomic creation: failures leave nothing partial (milestone 2 replaces compensation)', () => {
     const outboxFor = async (orderId: string) =>
       (await h.scanAll(h.tables.outbox)).filter((r) => r['orderId'] === orderId);

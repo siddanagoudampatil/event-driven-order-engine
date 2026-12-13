@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { CreateOrderInputSchema, InventorySchema, OrderSchema } from '../../src/types';
+import { aggregateLines } from '../../src/domain/orderMath';
+import {
+  CreateOrderInputSchema,
+  InventorySchema,
+  MAX_DISTINCT_PRODUCTS_PER_ORDER,
+  MAX_LINE_ITEMS_PER_REQUEST,
+  OrderEventEnvelopeSchema,
+  OrderSchema,
+} from '../../src/types';
 
 const valid = { customerId: 'cust-1', items: [{ productId: 'FLASH-001', quantity: 1 }] };
 
@@ -90,5 +98,69 @@ describe('money and counters are safe integers', () => {
     expect(InventorySchema.safeParse(inv).success).toBe(true);
     expect(InventorySchema.safeParse({ ...inv, available: 8 }).success).toBe(false);
     expect(InventorySchema.safeParse({ ...inv, available: -1, reserved: 11 }).success).toBe(false);
+  });
+});
+
+describe('size limits are checked before per-element validation (Zod 4 migration, GHSA-mrhx-c7xc-m3w5)', () => {
+  const line = (i: number) => ({ productId: `P-${i}`, quantity: 1 });
+
+  it(`accepts exactly ${MAX_LINE_ITEMS_PER_REQUEST} raw lines and rejects ${MAX_LINE_ITEMS_PER_REQUEST + 1} with one issue`, () => {
+    const atLimit = Array.from({ length: MAX_LINE_ITEMS_PER_REQUEST }, (_, i) => line(i));
+    expect(CreateOrderInputSchema.safeParse({ customerId: 'c', items: atLimit }).success).toBe(true);
+    const over = issuesFor({ customerId: 'c', items: [...atLimit, line(999)] });
+    expect(over).toHaveLength(1);
+    expect(over[0]).toMatchObject({ code: 'too_big', path: ['items'], maximum: MAX_LINE_ITEMS_PER_REQUEST });
+  });
+
+  it('an oversized array of invalid elements yields one issue, not one per element', () => {
+    // ~100 KB of "{}," elements: the HTTP body limit allows this many.
+    const items = Array.from({ length: 34_000 }, () => ({}));
+    const issues = issuesFor({ customerId: 'c', items });
+    expect(issues).toHaveLength(1);
+    expect(issues[0]).toMatchObject({ code: 'too_big', path: ['items'] });
+  });
+
+  it('raw line count and distinct products are separate limits: 97 lines of one product are 1 distinct product', () => {
+    const items = Array.from({ length: MAX_LINE_ITEMS_PER_REQUEST }, () => ({ productId: 'SAME', quantity: 1 }));
+    expect(CreateOrderInputSchema.safeParse({ customerId: 'c', items }).success).toBe(true);
+    expect(aggregateLines(items)).toEqual([{ productId: 'SAME', quantity: MAX_LINE_ITEMS_PER_REQUEST }]);
+    expect(MAX_DISTINCT_PRODUCTS_PER_ORDER).toBe(97);
+  });
+
+  it('an unsafe integer gives a single issue with the safe-integer message', () => {
+    const issues = issuesFor({ customerId: 'c', items: [{ productId: 'A', quantity: 2 ** 60 }] });
+    expect(issues).toHaveLength(1);
+    expect(issues[0]).toMatchObject({ code: 'too_big', message: 'Quantity exceeds the maximum safe integer' });
+  });
+
+  it('event payload items are bounded to 97 before element validation', () => {
+    const envelope = (items: unknown[]) => ({
+      eventId: '22222222-2222-4222-8222-222222222222',
+      eventType: 'ORDER_CREATED',
+      orderId: '11111111-1111-4111-8111-111111111111',
+      occurredAt: '2026-01-01T00:00:00.000Z',
+      schemaVersion: 1,
+      payload: { orderId: '11111111-1111-4111-8111-111111111111', customerId: 'c', totalAmountCents: 1, items },
+    });
+    const priced = (i: number) => ({ productId: `P-${i}`, quantity: 1, unitPriceCents: 1 });
+    expect(OrderEventEnvelopeSchema.safeParse(envelope(Array.from({ length: 97 }, (_, i) => priced(i)))).success).toBe(true);
+    const over = OrderEventEnvelopeSchema.safeParse(envelope(Array.from({ length: 87_000 }, () => ({}))));
+    expect(over.success).toBe(false);
+    expect(over.error?.issues).toHaveLength(1);
+    expect(over.error?.issues[0]?.path).toEqual(['payload', 'items']);
+  });
+
+  it('stored orders are not length-bounded: a milestone 1 order with 100 lines stays readable', () => {
+    const items = Array.from({ length: 100 }, (_, i) => ({ productId: `P-${i}`, quantity: 1, unitPriceCents: 1 }));
+    const order = {
+      orderId: '11111111-1111-4111-8111-111111111111',
+      customerId: 'c',
+      items,
+      totalAmountCents: 100,
+      status: 'INVENTORY_RESERVED',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+    expect(OrderSchema.safeParse(order).success).toBe(true);
   });
 });

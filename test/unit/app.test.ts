@@ -8,7 +8,8 @@ import { canonicalRequestHash, hashIdempotencyKey, type IdempotencyRepository } 
 import type { InventoryRepository } from '../../src/repositories/inventory';
 import type { OrderCreationWriter } from '../../src/repositories/orderCreation';
 import type { OrdersRepository } from '../../src/repositories/orders';
-import type { IdempotencyRecord, Order } from '../../src/types';
+import { MAX_DISTINCT_PRODUCTS_PER_ORDER, type IdempotencyRecord, type Order } from '../../src/types';
+import { MAX_RESPONSE_ISSUES } from '../../src/validation';
 
 let server: Server | undefined;
 afterEach(async () => {
@@ -185,6 +186,52 @@ describe('HTTP mapping', () => {
       const res = await post(base, validBody, { 'Idempotency-Key': KEY });
       expect(res.status).toBe(422);
       expect(await res.json()).toEqual({ error: 'IDEMPOTENCY_KEY_REUSED' });
+    });
+  });
+
+  describe('bounded validation output', () => {
+    it('caps the issues in a 400 body and reports how many were omitted', async () => {
+      const base = await start();
+      // 97 empty lines: the line count is valid, so every line is validated (2 issues each).
+      const res = await post(base, JSON.stringify({ customerId: 'c', items: Array.from({ length: 97 }, () => ({})) }));
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { error: string; issues: unknown[]; issuesOmitted: number };
+      expect(body.error).toBe('VALIDATION_ERROR');
+      expect(body.issues).toHaveLength(MAX_RESPONSE_ISSUES);
+      expect(body.issuesOmitted).toBe(97 * 2 - MAX_RESPONSE_ISSUES);
+    });
+
+    it('an oversized items array (near the 100 KB body limit) returns one small issue', async () => {
+      const base = await start();
+      const payload = JSON.stringify({ customerId: 'c', items: Array.from({ length: 33_000 }, () => ({})) });
+      expect(payload.length).toBeGreaterThan(95_000);
+      const res = await post(base, payload);
+      expect(res.status).toBe(400);
+      const text = await res.text();
+      expect(text.length).toBeLessThan(1_000);
+      const body = JSON.parse(text) as { issues: Array<{ path: unknown[]; code: string }>; issuesOmitted?: number };
+      expect(body.issues).toEqual([expect.objectContaining({ code: 'too_big', path: ['items'] })]);
+      expect(body.issuesOmitted).toBeUndefined();
+    });
+
+    it('caps the keys listed in an unrecognized_keys issue', async () => {
+      const base = await start();
+      const extra = Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`k${i}`, 1]));
+      const res = await post(base, JSON.stringify({ ...JSON.parse(validBody), ...extra }));
+      expect(res.status).toBe(400);
+      const text = await res.text();
+      expect(text.length).toBeLessThan(2_000);
+      const issue = (JSON.parse(text) as { issues: Array<Record<string, unknown>> }).issues[0];
+      expect(issue).toMatchObject({ code: 'unrecognized_keys', keysOmitted: 480 });
+      expect(issue?.['keys']).toHaveLength(20);
+    });
+
+    it(`accepts an order with ${MAX_DISTINCT_PRODUCTS_PER_ORDER} distinct products (the supported limit)`, async () => {
+      const base = await start();
+      const items = Array.from({ length: MAX_DISTINCT_PRODUCTS_PER_ORDER }, (_, i) => ({ productId: `P-${i}`, quantity: 1 }));
+      const res = await post(base, JSON.stringify({ customerId: 'c', items }), { 'Idempotency-Key': 'limit-test-0001' });
+      expect(res.status).toBe(201);
+      expect(((await res.json()) as { items: unknown[] }).items).toHaveLength(MAX_DISTINCT_PRODUCTS_PER_ORDER);
     });
   });
 

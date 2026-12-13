@@ -185,4 +185,25 @@ describe.skipIf(!inject('localstackReachable'))('payment saga worker against Loc
     expect(await h.readInventory(p)).toMatchObject({ reserved: 1, available: 1 });
     expect(await processedFor(orderId)).toHaveLength(0);
   });
+  it('an oversized event payload takes the same DLQ path without per-item validation', async () => {
+    const p = pid('OVERSIZE');
+    await h.seed([{ productId: p, stock: 1, priceCents: 100 }]);
+    const created = await postOrder(base, { customerId: 'cust-oversize', items: [{ productId: p, quantity: 1 }] });
+    const orderId = String(created.body['orderId']);
+    const envelope = JSON.parse(await envelopeFor(orderId)) as { payload: Record<string, unknown> };
+    const body = JSON.stringify({ ...envelope, eventId: randomUUID(), payload: { ...envelope.payload, items: Array.from({ length: 80_000 }, () => ({})) } });
+    expect(body.length).toBeLessThan(256 * 1024);
+    await h.sendRaw(body);
+
+    const worker = h.makeWorker({ gateway: gateway(), settings: { visibilityTimeoutSeconds: 1 } });
+    const deadline = Date.now() + 30_000;
+    const outcomes: string[] = [];
+    while ((await h.queueDepth(h.dlqUrl)).visible < 1 && Date.now() < deadline) {
+      outcomes.push(...(await worker.pollOnce(1)));
+    }
+    expect(outcomes).toEqual(['invalid', 'invalid', 'invalid', 'invalid', 'invalid']);
+    expect(await h.queueDepth(h.dlqUrl)).toMatchObject({ visible: 1 });
+    expect((await getOrder(orderId))['status']).toBe('INVENTORY_RESERVED');
+    expect(await h.readInventory(p)).toMatchObject({ reserved: 1, available: 0 });
+  });
 });

@@ -210,7 +210,7 @@ Because nothing partial can commit, milestone 1's release-on-failure compensatio
 
 `npm run worker` ([`src/worker/paymentWorker.ts`](src/worker/paymentWorker.ts)) long-polls `order-events-queue` (up to 10 messages, `WaitTimeSeconds` 10, which fits inside the 30 s SQS request timeout) and, for each message:
 
-1. **Validates** the body with zod. An invalid body, an unknown `eventType` or an unknown `schemaVersion` is logged and **left unacked**, so SQS redrives it to the DLQ.
+1. **Validates** the body with zod. An invalid body, an unknown `eventType` or an unknown `schemaVersion` is logged and **left unacked**, so SQS redrives it to the DLQ. `payload.items` longer than 97 is rejected before any item is validated, and the logged reason is capped at a few issues and a bounded length.
 2. **Deduplicates:** a consistent read of `ProcessedEvents[eventId]`. If the event is already there, the worker acks and stops; the gateway is never called.
 3. **Loads the order** with a consistent read. The persisted order is the source of truth for amount, customer and lines. If it is no longer `INVENTORY_RESERVED`, the worker acks.
 4. **Charges** through `PaymentGateway`, with idempotency key `order-<orderId>`.
@@ -356,6 +356,12 @@ Dummy `test` credentials are used **only** when the endpoint host is `localhost`
 | `POST /orders` `{ customerId, items: [{ productId, quantity }] }`, optional `Idempotency-Key` header | `201` new order (with `Location`) · `200` idempotent replay · `400` `VALIDATION_ERROR`, `MALFORMED_JSON`, `TOO_MANY_ITEMS` (> 97 distinct products), `AMOUNT_OVERFLOW`, `INVALID_IDEMPOTENCY_KEY` · `404` `PRODUCT_NOT_FOUND` · `409` `{ "error": "INSUFFICIENT_STOCK", "productId" }` · `422` `IDEMPOTENCY_KEY_REUSED` · `503` contention, retryable, with `Retry-After` · `500` `{ "error": "INTERNAL_ERROR", "requestId" }` |
 | `GET /orders/:id` | `200` order with its current status · `404` |
 
+**`400 VALIDATION_ERROR` body:** `{ "error": "VALIDATION_ERROR", "issues": [...] }`, with Zod 4 issue objects (`code`, `path`, `message`, plus code-specific fields).
+- At most 20 issues are returned; if more were found, `issuesOmitted` gives the count.
+- Each message is capped at 200 characters, and an `unrecognized_keys` issue lists at most 20 keys (`keysOmitted` counts the rest).
+- `items` may hold at most 97 raw lines. That count is checked before any line is validated, so an oversized array yields one `too_big` issue.
+- Separately, after duplicate `productId`s are merged, an order may contain at most 97 distinct products (`TOO_MANY_ITEMS`). With today's equal limits, a request that passes the line-count check always passes this one too.
+
 The server sets `orderId`, timestamps, unit prices (taken from inventory), totals (integer cents) and status; clients can't send any of them. Every response carries an `X-Request-Id`, and every log line for the request includes `requestId` (plus `orderId` once one exists).
 
 ---
@@ -382,7 +388,8 @@ src/
 ├── relay/outboxRelay.ts          # Polling relay
 ├── worker/paymentWorker.ts       # Saga payment step
 ├── payments/paymentGateway.ts    # PaymentGateway + deterministic simulator
-└── types/index.ts                # Zod schemas: orders, inventory, events, idempotency
+├── types/index.ts                # Zod schemas: orders, inventory, events, idempotency
+└── validation.ts                 # Caps on validation issues in HTTP responses and worker logs
 test/unit/                        # No external dependencies
 test/integration/                 # LocalStack: per-test-file tables and queues
 scripts/localstack-init.sh        # Idempotent tables, TTL, queues, DLQ redrive

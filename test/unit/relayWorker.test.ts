@@ -101,6 +101,34 @@ describe('parseMessageBody', () => {
   });
 });
 
+describe('parseMessageBody: bounded rejection detail', () => {
+  const base = JSON.parse(JSON.stringify(toEnvelope(record(1)))) as Record<string, unknown> & { payload: Record<string, unknown> };
+
+  it('rejects oversized payload items with one short reason', () => {
+    const body = JSON.stringify({ ...base, payload: { ...base.payload, items: Array.from({ length: 80_000 }, () => ({})) } });
+    expect(body.length).toBeGreaterThan(200_000); // within the 256 KiB SQS limit
+    const r = parseMessageBody(body);
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.reason).toMatch(/^invalid envelope: payload\.items: /);
+    expect(r.reason.length).toBeLessThan(300);
+  });
+
+  it('caps the number of issues and the length of the reason', () => {
+    const items = Array.from({ length: 97 }, () => ({ productId: 'x'.repeat(500), quantity: 'bad', unitPriceCents: -1 }));
+    const r = parseMessageBody(JSON.stringify({ ...base, payload: { ...base.payload, items } }));
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.reason).toMatch(/\(\+\d+ more\)$/);
+    expect(r.reason.length).toBeLessThan(700);
+  });
+
+  it('does not echo long or non-string ids and event types into logs', () => {
+    const r = parseMessageBody(JSON.stringify({ ...base, eventId: 'e'.repeat(10_000), orderId: [1, 2, 3], eventType: 't'.repeat(10_000) }));
+    expect(r).toEqual({ ok: false, reason: 'unknown event type (not a short string)' });
+  });
+});
+
 describe('PaymentWorker.handle', () => {
   function setup(saga: Partial<SagaRepository>, o: Order = order(1)) {
     const sent: object[] = [];
@@ -170,6 +198,15 @@ describe('PaymentWorker.handle', () => {
     expect(f.deletes()).toBe(0);
     const change = f.sent.find((c) => c instanceof ChangeMessageVisibilityCommand) as ChangeMessageVisibilityCommand;
     expect(change.input.VisibilityTimeout).toBe(3);
+  });
+
+  it('oversized message: invalid, neither deleted nor charged (same redrive path as other invalid messages)', async () => {
+    const f = setup({});
+    const env = JSON.parse(JSON.stringify(toEnvelope(record(1)))) as { payload: Record<string, unknown> };
+    const big = JSON.stringify({ ...env, payload: { ...env.payload, items: Array.from({ length: 80_000 }, () => ({})) } });
+    expect(await f.worker.handle(f.message(1, big))).toBe('invalid');
+    expect(f.sent).toHaveLength(0);
+    expect(f.gateway.calls).toHaveLength(0);
   });
 
   it('invalid message: neither deleted nor charged (left for redrive)', async () => {

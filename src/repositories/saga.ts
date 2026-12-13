@@ -11,15 +11,13 @@ import type { Order } from '../types';
 import { inventoryUpdateAction } from './inventoryActions';
 import { executeTransaction, TransactionCancelledError, type ExecuteOptions } from './transactions';
 
-export const ProcessedEventSchema = z
-  .object({
-    eventId: z.string().uuid(),
-    eventType: z.string(),
-    orderId: z.string().uuid(),
-    outcome: z.enum(['PAID', 'CANCELLED']),
-    processedAt: z.string().datetime(),
-  })
-  .strict();
+export const ProcessedEventSchema = z.strictObject({
+  eventId: z.uuid(),
+  eventType: z.string(),
+  orderId: z.uuid(),
+  outcome: z.enum(['PAID', 'CANCELLED']),
+  processedAt: z.iso.datetime(),
+});
 export type ProcessedEvent = z.infer<typeof ProcessedEventSchema>;
 
 export interface SagaTables {
