@@ -60,8 +60,11 @@ describe('CreateOrderInputSchema (strict ingress contract)', () => {
     ]);
   });
 
-  it('rejects more than 100 line items (the TransactWriteItems limit)', () => {
-    const items = Array.from({ length: 101 }, (_, i) => ({ productId: `P-${i}`, quantity: 1 }));
+  // Milestone 2: 97 distinct products + order, outbox and idempotency Puts = 100 actions.
+  it('rejects more than 97 line items (the per-order transaction budget)', () => {
+    const ok = Array.from({ length: 97 }, (_, i) => ({ productId: `P-${i}`, quantity: 1 }));
+    expect(CreateOrderInputSchema.safeParse({ customerId: 'c', items: ok }).success).toBe(true);
+    const items = Array.from({ length: 98 }, (_, i) => ({ productId: `P-${i}`, quantity: 1 }));
     expect(issuesFor({ ...valid, items })[0]?.path).toEqual(['items']);
   });
 });
