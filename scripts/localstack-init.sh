@@ -26,6 +26,27 @@ create_queue_if_missing() {
   fi
 }
 
+# Main queue with a dead-letter queue. Attributes are (re)applied when the queue already exists,
+# so an environment created before the DLQ existed is upgraded in place.
+configure_event_queues() {
+  local dlq_name="order-events-dlq"
+  local queue_name="order-events-queue"
+  create_queue_if_missing "$dlq_name"
+  local dlq_url dlq_arn
+  dlq_url=$($AWS_CMD sqs get-queue-url --queue-name "$dlq_name" --query QueueUrl --output text)
+  dlq_arn=$($AWS_CMD sqs get-queue-attributes --queue-url "$dlq_url" \
+    --attribute-names QueueArn --query Attributes.QueueArn --output text)
+  # Retain dead letters longer than the main queue keeps messages.
+  $AWS_CMD sqs set-queue-attributes --queue-url "$dlq_url" --attributes MessageRetentionPeriod=1209600
+  create_queue_if_missing "$queue_name"
+  local queue_url
+  queue_url=$($AWS_CMD sqs get-queue-url --queue-name "$queue_name" --query QueueUrl --output text)
+  echo "Applying RedrivePolicy (maxReceiveCount=5 -> ${dlq_name}) and VisibilityTimeout=30 to ${queue_name}..."
+  local attrs
+  attrs=$(printf '{"VisibilityTimeout":"30","RedrivePolicy":"{\\"deadLetterTargetArn\\":\\"%s\\",\\"maxReceiveCount\\":\\"5\\"}"}' "$dlq_arn")
+  $AWS_CMD sqs set-queue-attributes --queue-url "$queue_url" --attributes "$attrs"
+}
+
 create_table_if_missing() {
   local table_name="$1"
   local key_attr="$2"
@@ -76,13 +97,15 @@ enable_ttl_if_disabled() {
   fi
 }
 
-create_queue_if_missing "order-events-queue"
+configure_event_queues
 create_table_if_missing "Orders" "orderId"
 create_table_if_missing "Inventory" "productId"
 create_outbox_table_if_missing
 create_table_if_missing "IdempotencyKeys" "keyHash"
 # TTL is cleanup only; the application treats expiresAtEpochSeconds as the logical deadline.
 enable_ttl_if_disabled "IdempotencyKeys" "expiresAtEpochSeconds"
+# One item per consumed event: the worker's idempotency record (attribute_not_exists(eventId)).
+create_table_if_missing "ProcessedEvents" "eventId"
 
 echo "=== LocalStack Resource Verification ==="
 $AWS_CMD sqs list-queues || true
