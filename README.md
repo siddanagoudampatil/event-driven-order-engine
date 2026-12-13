@@ -60,7 +60,7 @@ The worker only moves an order out of `INVENTORY_RESERVED`. Both transitions are
 Two runs are recorded here. They are different runs of different test counts:
 
 1. **Historical fresh-clone run (145 tests), at commit `249202d`**, before the Zod 4 and Vitest 4 upgrades. Its details follow.
-2. **Upgraded branch (161 tests),** after the Zod 4 and Vitest 4 commits. This was run in the working copy, not from a fresh clone; see [Runs on the upgraded branch](#runs-on-the-upgraded-branch).
+2. **Fresh-clone run of the upgraded branch (161 tests), at commit `f405106`**, after the Zod 4 and Vitest 4 commits. See [Fresh-clone verification of the upgraded branch](#fresh-clone-verification-of-the-upgraded-branch).
 
 **Fresh-clone verification (historical, 145 tests).** The branch was cloned fresh at commit `249202d` and checked against an [isolated LocalStack instance](#isolated-localstack-for-verification):
 - `npm ci`, `npm run typecheck`, `npm run build` and `npm test` all passed. **145 tests passed: 122 unit, 23 integration, 0 skipped.**
@@ -98,18 +98,25 @@ Saga burst: 100 orders (26 decline- customers) -> PAID 74, CANCELLED 26; relay+w
 
 Milestone 1 was verified the same way from a fresh clone of commit `655f73e` (92 tests).
 
-#### Runs on the upgraded branch
+#### Fresh-clone verification of the upgraded branch
 
-After the Zod 4 upgrade (which added 16 regression tests) and the Vitest 4 upgrade, the suite has **161 tests: 136 unit, 25 integration**. In the working copy of the branch, `npm ci`, `npm run typecheck`, `npm run build` and `npm test` passed with **161 passed, 0 skipped** on two Node versions:
-- **Node 24.24.0** (macOS), against an isolated LocalStack 4.4.0.
-- **Node 20.19.0**, the lowest supported version, in a `node:20.19.0-bookworm-slim` container on the same isolated Docker network.
+After the Zod 4 upgrade (which added 16 regression tests) and the Vitest 4 upgrade, the suite has **161 tests: 136 unit, 25 integration**. Fresh clones of commit `f405106` were checked against an [isolated LocalStack 4.4.0 instance](#isolated-localstack-for-verification) on two Node versions:
+- **Node 24.24.0** (macOS).
+- **Node 20.19.0**, the lowest supported version, in a `node:20.19.0-bookworm-slim` container. It used a second fresh clone and reached the same isolated instance over a private Docker network.
+
+On both versions, `npm ci`, `npm run typecheck`, `npm run build` and `npm test` passed: **161 passed (136 unit, 25 integration), 0 skipped.** `npm audit` reported **0 vulnerabilities**, including development dependencies.
 
 Both runs reproduced the guarantees above:
-- 100 × `201` and 400 × `409` naming FLASH-001; final `stock=100, reserved=100, available=0`; one outbox record per order;
+- 100 × `201` and 400 × `409` naming FLASH-001; `condition-image=400`; final `stock=100, reserved=100, available=0`; exactly one outbox record per order;
 - the idempotency race: 1 × `201`, 49 × `200`, one `orderId`;
-- duplicate-delivery and DLQ tests passing.
+- the duplicate-delivery and DLQ tests, including the oversized-payload DLQ test, passing.
 
 The saga burst split 75 PAID / 25 CANCELLED in both runs, with counters 100/75/25. As noted above, the split varies from run to run.
+
+The same instance also passed the setup and manual checks again:
+- **Init hook:** it provisioned every table and queue on first start. A second run exited 0, skipped all 8 existing resources and left the before/after snapshot identical.
+- **Manual walkthrough** (on Node 24.24.0, following [Getting started](#getting-started)): a keyed POST returned `201`, a repeat returned `200` with the same `orderId`, and the same key with a different body returned `422`. An empty `items` array returned `400` with one issue. The order reached `PAID`, and a `decline-1` order reached `CANCELLED` (`PAYMENT_DECLINED`). FLASH-001 ended at 100/2/98.
+- **SIGTERM** stopped the relay and worker after their in-flight work (`relay stopped`, `worker stopped`). The worker first finished its current long poll. This was a single manual check, not an automated test.
 
 ### What is and isn't verified
 
