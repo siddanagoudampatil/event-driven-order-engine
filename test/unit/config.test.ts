@@ -13,9 +13,21 @@ describe('config', () => {
       inventoryTable: 'Inventory',
       ordersTable: 'Orders',
       orderEventsQueue: 'order-events-queue',
+      outboxTable: 'Outbox',
+      idempotencyTable: 'IdempotencyKeys',
+      processedEventsTable: 'ProcessedEvents',
+      orderEventsDlq: 'order-events-dlq',
+      idempotencyTtlSeconds: 24 * 3600,
       port: 3000,
     });
     expect(buildDynamoClientConfig(c).credentials).toEqual({ accessKeyId: 'test', secretAccessKey: 'test' });
+  });
+
+  it('rejects a worker long poll that would not fit inside the SQS request timeout', () => {
+    expect(() => parseConfig({ WORKER_WAIT_TIME_SECONDS: '20', SQS_REQUEST_TIMEOUT_MS: '20000' })).toThrow(
+      /WORKER_WAIT_TIME_SECONDS/,
+    );
+    expect(parseConfig({ WORKER_WAIT_TIME_SECONDS: '20', SQS_REQUEST_TIMEOUT_MS: '25000' }).worker.waitTimeSeconds).toBe(20);
   });
 
   it('AWS_ENDPOINT=aws selects real AWS with the default credential chain', () => {

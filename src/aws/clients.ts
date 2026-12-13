@@ -1,19 +1,19 @@
 import { DynamoDBClient, type DynamoDBClientConfig } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
+import { GetQueueUrlCommand, SQSClient } from '@aws-sdk/client-sqs';
 import type { AppConfig } from '../config';
 
 /**
  * Two Document Clients share one configuration but differ in retry policy:
  *
- * - `doc` (SDK default retries): reads, and TransactWriteItems with an explicit
- *   ClientRequestToken. The SDK resends the same input on retry, so the same token makes a
- *   replayed transaction idempotent (DynamoDB dedupes tokens for 10 minutes).
+ * - `doc` (SDK default retries): reads, and conditional updates whose replay is harmless
+ *   (a replay after success fails its condition, which the caller treats as "already done").
  *
- * - `docNoRetry` (maxAttempts: 1): single-item UpdateItem (reserve/release) and the order
- *   PutItem. These are not idempotent: if a request times out after DynamoDB applied it,
- *   an automatic replay would decrement stock twice, or turn our own committed PutItem into
- *   a ConditionalCheckFailed. With no automatic retry, a timeout surfaces as an ambiguous
- *   outcome that the caller handles explicitly.
+ * - `docNoRetry` (maxAttempts: 1): every TransactWriteItems. Retries are owned by
+ *   executeTransaction (src/repositories/transactions.ts), which resends the identical request
+ *   (same ClientRequestToken) only for conflicts and throttling, with bounded jittered backoff.
+ *   A timeout is never retried blindly: it surfaces as an ambiguous outcome that the caller
+ *   resolves with a strongly consistent read.
  */
 export interface DynamoClients {
   readonly doc: DynamoDBDocumentClient;
@@ -50,4 +50,26 @@ export function createDynamoClients(config: AppConfig): DynamoClients {
       rawNoRetry.destroy();
     },
   };
+}
+
+/**
+ * SQS client with the same endpoint/credential rules as DynamoDB. The request timeout must exceed
+ * the worker's long-poll wait (enforced in src/config.ts). Default SDK retries are safe here:
+ * SendMessageBatch duplicates are absorbed by the idempotent consumer, and Delete/ChangeVisibility
+ * are idempotent.
+ */
+export function createSqsClient(config: AppConfig): SQSClient {
+  const dynamo = buildDynamoClientConfig(config);
+  return new SQSClient({
+    region: config.region,
+    requestHandler: { connectionTimeout: 3_000, requestTimeout: config.sqsRequestTimeoutMs },
+    ...(dynamo.endpoint !== undefined ? { endpoint: dynamo.endpoint } : {}),
+    ...(dynamo.credentials !== undefined ? { credentials: dynamo.credentials } : {}),
+  });
+}
+
+export async function resolveQueueUrl(sqs: SQSClient, queueName: string): Promise<string> {
+  const out = await sqs.send(new GetQueueUrlCommand({ QueueName: queueName }));
+  if (out.QueueUrl === undefined) throw new Error(`Queue ${queueName} not found`);
+  return out.QueueUrl;
 }

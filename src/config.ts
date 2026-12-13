@@ -35,7 +35,9 @@ const EnvSchema = z.object({
   ORDERS_TABLE: z.string().trim().min(1).default('Orders'),
   OUTBOX_TABLE: z.string().trim().min(1).default('Outbox'),
   IDEMPOTENCY_TABLE: z.string().trim().min(1).default('IdempotencyKeys'),
+  PROCESSED_EVENTS_TABLE: z.string().trim().min(1).default('ProcessedEvents'),
   ORDER_EVENTS_QUEUE: z.string().trim().min(1).default('order-events-queue'),
+  ORDER_EVENTS_DLQ: z.string().trim().min(1).default('order-events-dlq'),
   /** Pending outbox records are spread over this many GSI partitions to avoid one hot key. */
   OUTBOX_PENDING_SHARDS: z.coerce.number().int().min(1).max(64).default(4),
   IDEMPOTENCY_TTL_HOURS: z.coerce.number().int().min(1).max(24 * 30).default(24),
@@ -43,6 +45,21 @@ const EnvSchema = z.object({
   TX_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(8),
   TX_BASE_DELAY_MS: z.coerce.number().int().min(1).max(5_000).default(25),
   TX_MAX_DELAY_MS: z.coerce.number().int().min(1).max(30_000).default(1_000),
+  /** Relay: idle sleep between empty polls, and the GSI query page size. */
+  RELAY_POLL_INTERVAL_MS: z.coerce.number().int().min(10).max(60_000).default(1_000),
+  RELAY_PAGE_SIZE: z.coerce.number().int().min(1).max(1_000).default(100),
+  /** Worker long poll. Must finish well inside SQS_REQUEST_TIMEOUT_MS (checked below). */
+  WORKER_WAIT_TIME_SECONDS: z.coerce.number().int().min(0).max(20).default(10),
+  WORKER_MAX_MESSAGES: z.coerce.number().int().min(1).max(10).default(10),
+  /** Visibility granted per receive; extended by a heartbeat while a message is being processed. */
+  WORKER_VISIBILITY_TIMEOUT_SECONDS: z.coerce.number().int().min(1).max(43_200).default(30),
+  /** Delay before a transient payment failure is retried (via ChangeMessageVisibility). */
+  WORKER_RETRY_DELAY_SECONDS: z.coerce.number().int().min(0).max(43_200).default(5),
+  /** Upper bound on one message's processing; the heartbeat stops extending after this. */
+  WORKER_MAX_PROCESSING_SECONDS: z.coerce.number().int().min(1).max(43_200).default(120),
+  SQS_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(30_000),
+  /** Simulated gateway: amounts above this are declined. */
+  PAYMENT_DECLINE_ABOVE_CENTS: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(100_000),
   PORT: z.coerce.number().int().min(0).max(65535).default(3000),
   DYNAMODB_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(100).max(120_000).default(10_000),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
@@ -58,7 +75,13 @@ export interface AppConfig {
   readonly ordersTable: string;
   readonly outboxTable: string;
   readonly idempotencyTable: string;
+  readonly processedEventsTable: string;
   readonly orderEventsQueue: string;
+  readonly orderEventsDlq: string;
+  readonly relay: { readonly pollIntervalMs: number; readonly pageSize: number };
+  readonly worker: WorkerSettings;
+  readonly sqsRequestTimeoutMs: number;
+  readonly paymentDeclineAboveCents: number;
   readonly outboxPendingShards: number;
   readonly idempotencyTtlSeconds: number;
   readonly txRetry: TxRetryPolicy;
@@ -66,6 +89,14 @@ export interface AppConfig {
   /** Per-attempt socket timeout for DynamoDB calls. A timed-out write is treated as ambiguous. */
   readonly dynamoRequestTimeoutMs: number;
   readonly logLevel: z.infer<typeof EnvSchema>['LOG_LEVEL'];
+}
+
+export interface WorkerSettings {
+  readonly waitTimeSeconds: number;
+  readonly maxMessages: number;
+  readonly visibilityTimeoutSeconds: number;
+  readonly retryDelaySeconds: number;
+  readonly maxProcessingSeconds: number;
 }
 
 export interface TxRetryPolicy {
@@ -93,6 +124,13 @@ export function parseConfig(env: NodeJS.ProcessEnv): AppConfig {
     DYNAMODB_REQUEST_TIMEOUT_MS: env['DYNAMODB_REQUEST_TIMEOUT_MS'] || undefined,
   });
 
+  // A long poll that outlives the HTTP request timeout would be reported as a failure.
+  if (parsed.WORKER_WAIT_TIME_SECONDS * 1000 + 5_000 > parsed.SQS_REQUEST_TIMEOUT_MS) {
+    throw new Error(
+      `WORKER_WAIT_TIME_SECONDS (${parsed.WORKER_WAIT_TIME_SECONDS}s) + 5s must fit within SQS_REQUEST_TIMEOUT_MS (${parsed.SQS_REQUEST_TIMEOUT_MS}ms)`,
+    );
+  }
+
   let endpoint: string | undefined;
   if (parsed.AWS_ENDPOINT.toLowerCase() === REAL_AWS_SENTINEL) {
     endpoint = undefined;
@@ -114,7 +152,19 @@ export function parseConfig(env: NodeJS.ProcessEnv): AppConfig {
     ordersTable: parsed.ORDERS_TABLE,
     outboxTable: parsed.OUTBOX_TABLE,
     idempotencyTable: parsed.IDEMPOTENCY_TABLE,
+    processedEventsTable: parsed.PROCESSED_EVENTS_TABLE,
     orderEventsQueue: parsed.ORDER_EVENTS_QUEUE,
+    orderEventsDlq: parsed.ORDER_EVENTS_DLQ,
+    relay: { pollIntervalMs: parsed.RELAY_POLL_INTERVAL_MS, pageSize: parsed.RELAY_PAGE_SIZE },
+    worker: {
+      waitTimeSeconds: parsed.WORKER_WAIT_TIME_SECONDS,
+      maxMessages: parsed.WORKER_MAX_MESSAGES,
+      visibilityTimeoutSeconds: parsed.WORKER_VISIBILITY_TIMEOUT_SECONDS,
+      retryDelaySeconds: parsed.WORKER_RETRY_DELAY_SECONDS,
+      maxProcessingSeconds: parsed.WORKER_MAX_PROCESSING_SECONDS,
+    },
+    sqsRequestTimeoutMs: parsed.SQS_REQUEST_TIMEOUT_MS,
+    paymentDeclineAboveCents: parsed.PAYMENT_DECLINE_ABOVE_CENTS,
     outboxPendingShards: parsed.OUTBOX_PENDING_SHARDS,
     idempotencyTtlSeconds: parsed.IDEMPOTENCY_TTL_HOURS * 3600,
     txRetry: {
