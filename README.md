@@ -34,7 +34,7 @@ final FLASH-001 (consistent read): stock=100 reserved=100 available=0
 
 No other status codes and no connection errors occurred. LocalStack returned the item image (`ALL_OLD`) with each failed conditional update, so all 400 conflicts were classified from the item as the condition saw it. The follow-up read described below was not used in these runs.
 
-The [Getting started](#getting-started) walkthrough (`npm ci` → `docker compose up -d` from an empty LocalStack → `npm run seed` → `npm run dev` → the curl examples → `npm test`) and **all 92 tests** (84 unit + 8 integration) passed in a clean isolated copy of the working tree. **Verification from a fresh `git clone` is still pending.**
+**Fresh-clone verification:** the [Getting started](#getting-started) walkthrough (`npm ci` → `docker compose up -d` from an empty LocalStack → `npm run seed` → `npm run dev` → the curl examples), `npm run typecheck`, `npm run build`, and `npm test` all passed from a fresh `git clone` of commit `655f73e`. All **92 tests passed** (84 unit, 8 integration, 0 skipped). The run used an isolated LocalStack 4.4.0 instance with port overrides (`AWS_ENDPOINT=http://localhost:4577`, `PORT=3077`), so it didn't touch an existing dev instance. The fresh clone produced the same concurrency results shown above.
 
 The integration tests create their own uniquely named tables and drop them afterwards, so they don't touch the data `npm run seed` writes. If LocalStack is **unreachable**, the integration suite is skipped with a banner saying the no-oversell test has not run. If LocalStack is reachable and anything fails, the run fails.
 
@@ -93,7 +93,7 @@ Non-idempotent writes (single-item reserve and release, and the order `PutItem`)
 
 ## Getting started
 
-These steps, followed by `npm test` (all 92 tests), passed in a clean isolated copy of the working tree. Running them from a fresh `git clone` hasn't been verified yet.
+These steps, followed by `npm run typecheck`, `npm run build` and `npm test` (92 tests, 0 skipped), passed from a fresh `git clone` of commit `655f73e`, using an isolated LocalStack 4.4.0 instance with port overrides. See [Observed results](#observed-results-localstack-440).
 
 Prerequisites: **Node.js >= 20.12** (it uses native `.env` loading) and **Docker** with Compose.
 
@@ -157,7 +157,7 @@ LocalStack here keeps data in memory. If you see a `MALFORMED_INVENTORY` error i
 docker compose down && docker compose up -d && npm run seed
 ```
 
-If `npm run seed` reports a missing table, check `docker logs order_engine_localstack` for the init hook's output. LocalStack runs `scripts/localstack-init.sh` directly, so the file must be executable. It was originally committed as mode `100644`. The working tree now changes it to `100755`, and fresh clones get the executable bit once that mode change is committed. A `Permission denied` there means the file isn't executable in your checkout. Run `chmod +x scripts/localstack-init.sh`, then recreate the container.
+If `npm run seed` reports a missing table, check `docker logs order_engine_localstack` for the init hook's output. LocalStack runs `scripts/localstack-init.sh` directly, so the file must be executable. Git records it as mode `100755` (it was originally committed as `100644`), and the fresh clone of commit `655f73e` checked it out as executable. A `Permission denied` there means the file isn't executable in your checkout. Run `chmod +x scripts/localstack-init.sh`, then recreate the container.
 
 ---
 
