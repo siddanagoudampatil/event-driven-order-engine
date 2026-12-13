@@ -57,7 +57,12 @@ The worker only moves an order out of `INVENTORY_RESERVED`. Both transitions are
 
 ### Observed results (LocalStack 4.4.0)
 
-**Fresh-clone verification.** The branch was cloned fresh at commit `249202d` and checked against an [isolated LocalStack instance](#isolated-localstack-for-verification):
+Two runs are recorded here. They are different runs of different test counts:
+
+1. **Historical fresh-clone run (145 tests), at commit `249202d`**, before the Zod 4 and Vitest 4 upgrades. Its details follow.
+2. **Upgraded branch (161 tests),** after the Zod 4 and Vitest 4 commits. This was run in the working copy, not from a fresh clone; see [Runs on the upgraded branch](#runs-on-the-upgraded-branch).
+
+**Fresh-clone verification (historical, 145 tests).** The branch was cloned fresh at commit `249202d` and checked against an [isolated LocalStack instance](#isolated-localstack-for-verification):
 - `npm ci`, `npm run typecheck`, `npm run build` and `npm test` all passed. **145 tests passed: 122 unit, 23 integration, 0 skipped.**
 - The init hook provisioned every table and queue on first start.
 - Running the hook a second time against the same instance exited 0 and skipped every existing resource. A before/after snapshot (tables, keys, GSI, TTL, queue attributes and the RedrivePolicy) was identical.
@@ -92,6 +97,19 @@ Saga burst: 100 orders (26 decline- customers) -> PAID 74, CANCELLED 26; relay+w
 - SIGTERM stopped the relay and worker after their in-flight work (`relay stopped`, `worker stopped`). This was a single manual check, not an automated test.
 
 Milestone 1 was verified the same way from a fresh clone of commit `655f73e` (92 tests).
+
+#### Runs on the upgraded branch
+
+After the Zod 4 upgrade (which added 16 regression tests) and the Vitest 4 upgrade, the suite has **161 tests: 136 unit, 25 integration**. In the working copy of the branch, `npm ci`, `npm run typecheck`, `npm run build` and `npm test` passed with **161 passed, 0 skipped** on two Node versions:
+- **Node 24.24.0** (macOS), against an isolated LocalStack 4.4.0.
+- **Node 20.19.0**, the lowest supported version, in a `node:20.19.0-bookworm-slim` container on the same isolated Docker network.
+
+Both runs reproduced the guarantees above:
+- 100 × `201` and 400 × `409` naming FLASH-001; final `stock=100, reserved=100, available=0`; one outbox record per order;
+- the idempotency race: 1 × `201`, 49 × `200`, one `orderId`;
+- duplicate-delivery and DLQ tests passing.
+
+The saga burst split 75 PAID / 25 CANCELLED in both runs, with counters 100/75/25. As noted above, the split varies from run to run.
 
 ### What is and isn't verified
 
@@ -257,7 +275,13 @@ Orders created by milestone 1 remain readable: the saga fields are optional. The
 
 ## Getting started
 
-Prerequisites: **Node.js >= 20.12** and **Docker** with Compose.
+Prerequisites: **Node.js `^20.19.0 || ^22.12.0 || >=24.0.0`** and **Docker** with Compose.
+
+The Node range is set by the test toolchain:
+- Vite 8, which Vitest 4 installs, requires `^20.19.0 || >=22.12.0`.
+- Vitest 4 requires `^20.0.0 || ^22.0.0 || >=24.0.0`.
+
+The application itself needs only Node >= 20.12, for `process.loadEnvFile`.
 
 ```bash
 git clone <this-repo> && cd event-driven-order-engine
@@ -293,6 +317,8 @@ npm test                   # unit + integration
 npm run test:unit          # no LocalStack needed
 npm run test:integration
 ```
+
+Vitest 4 switches to a minimal reporter (summary and failures only) when it detects an AI coding agent in the environment. In that case, run `npm test -- --reporter=default` to see per-file results and the diagnostics the concurrency and saga tests print.
 
 `npm run build` compiles `src/` to `dist/`, and `npm start` runs the built API. The relay and worker handle SIGINT/SIGTERM by finishing the in-flight batch (the worker also waits for its current long poll, at most `WORKER_WAIT_TIME_SECONDS`) and then exiting. This was checked by hand, not by an automated test. Logs are JSON (Pino); pipe them through `npx pino-pretty` to read them.
 
@@ -396,6 +422,23 @@ scripts/localstack-init.sh        # Idempotent tables, TTL, queues, DLQ redrive
 ```
 
 ---
+
+## Dependencies and security
+
+`npm audit` reports **0 vulnerabilities**, including dev dependencies.
+
+**Zod 3 → 4.6.7 ([GHSA-mrhx-c7xc-m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5)).** Zod 3 recorded one issue for every invalid array element, with no limit. The upgrade fixes that. In addition, request `items` and event `payload.items` are now length-checked before any element is validated, and 400 bodies and worker logs are capped (see [API](#api)).
+
+Observed results for the tested inputs, where each array was filled with empty objects up to the size limit:
+
+| Tested input | Before (Zod 3.25.76) | After (Zod 4.6.7 + length checks) |
+|---|---|---|
+| `POST /orders`, ~100 KB body (the JSON limit), 34,066 empty items | 68,133 issues; 8.3 MB of issue JSON in the 400 response; ~23 MB heap | 1 issue (`too_big` on `items`); 400 response under 1 KB; ~2.4 MB heap |
+| SQS message, ~256 KiB (the SQS limit), 87,314 empty `payload.items` | 261,942 issues; ~35 MB of issue text; ~90 MB heap | 1 issue; ~5.8 MB heap; the logged reason is capped |
+
+Heap figures are single in-process measurements of the parse step, not load-test results.
+
+**Vitest 3.2.7 → 4.1.12** (dev only) removed the critical tinypool advisories and the @vitest/mocker advisory that the old test runner pulled in. As part of that upgrade, `vitest.config.ts` was renamed to `vitest.config.mts`: Vite 8 warns about ESM syntax in a file it loads as CommonJS. The test discovery, isolation and file-parallelism settings are unchanged.
 
 ## Design decisions and tradeoffs
 

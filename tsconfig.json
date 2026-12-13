@@ -23,6 +23,6 @@
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["src/**/*", "scripts/**/*.ts", "test/**/*.ts", "vitest.config.ts"],
+  "include": ["src/**/*", "scripts/**/*.ts", "test/**/*.ts", "vitest.config.mts"],
   "exclude": ["node_modules", "dist"]
 }
