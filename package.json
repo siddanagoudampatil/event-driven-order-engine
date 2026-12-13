@@ -10,6 +10,8 @@
     "build": "tsc -p tsconfig.build.json",
     "start": "npm run build && node dist/server.js",
     "seed": "tsx scripts/seed.ts",
+    "relay": "tsx src/bin/relay.ts",
+    "worker": "tsx src/bin/worker.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:unit": "vitest run --project unit",
