@@ -3,14 +3,16 @@ import express, { type ErrorRequestHandler, type Express, type RequestHandler } 
 import { z } from 'zod';
 import {
   AmountOverflowError,
+  IdempotencyKeyReusedError,
   InsufficientStockError,
   InventoryContentionError,
   ProductNotFoundError,
   TooManyItemsError,
 } from './errors';
-import type { OrderEventsPublisher } from './events/publisher';
 import type { Logger } from './logger';
+import { IDEMPOTENCY_KEY_PATTERN, type IdempotencyRepository } from './repositories/idempotency';
 import type { InventoryRepository } from './repositories/inventory';
+import type { OrderCreationWriter } from './repositories/orderCreation';
 import type { OrdersRepository } from './repositories/orders';
 import { OrderService } from './services/orderService';
 import { CreateOrderInputSchema } from './types';
@@ -28,8 +30,14 @@ declare global {
 export interface AppDeps {
   readonly inventory: InventoryRepository;
   readonly orders: OrdersRepository;
-  readonly publisher: OrderEventsPublisher;
+  readonly idempotency: IdempotencyRepository;
+  readonly writer: OrderCreationWriter;
+  readonly outboxPendingShards: number;
+  readonly idempotencyTtlSeconds: number;
   readonly logger: Logger;
+  /** Test hooks: deterministic ids/clock. */
+  readonly newId?: () => string;
+  readonly now?: () => Date;
 }
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
@@ -45,19 +53,33 @@ export function createApp(deps: AppDeps): Express {
   app.use(express.json({ limit: '100kb' }));
 
   app.post('/orders', async (req, res, next) => {
+    const idempotencyKey = req.get('idempotency-key');
+    if (idempotencyKey !== undefined && !IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)) {
+      res.status(400).json({
+        error: 'INVALID_IDEMPOTENCY_KEY',
+        message: 'Idempotency-Key must be 8-128 characters from [A-Za-z0-9._:-]',
+      });
+      return;
+    }
     const parsed = CreateOrderInputSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
       return;
     }
     try {
-      const order = await service.createOrder(parsed.data, {
+      const { order, outcome } = await service.createOrder(parsed.data, {
         log: res.locals.log,
+        ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
         onOrderId: (orderId) => {
           res.locals.orderId = orderId;
         },
       });
-      res.status(201).location(`/orders/${order.orderId}`).json(order);
+      // 201 when this request created the order; 200 when it replays an earlier one.
+      if (outcome === 'replayed') res.setHeader('Idempotent-Replayed', 'true');
+      res
+        .status(outcome === 'created' ? 201 : 200)
+        .location(`/orders/${order.orderId}`)
+        .json(order);
     } catch (err) {
       next(err);
     }
@@ -148,6 +170,10 @@ const errorHandler: ErrorRequestHandler = (err: unknown, _req, res, next) => {
   if (err instanceof InsufficientStockError) {
     log.info({ productId: err.productId, evidence: err.evidence }, 'insufficient stock');
     res.status(409).json({ error: 'INSUFFICIENT_STOCK', productId: err.productId });
+    return;
+  }
+  if (err instanceof IdempotencyKeyReusedError) {
+    res.status(422).json({ error: 'IDEMPOTENCY_KEY_REUSED' });
     return;
   }
   if (err instanceof ProductNotFoundError) {

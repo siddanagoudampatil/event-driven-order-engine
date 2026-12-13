@@ -1,19 +1,38 @@
 import { createApp } from './app';
 import { createDynamoClients } from './aws/clients';
 import { loadConfig } from './config';
-import { NoopOrderEventsPublisher } from './events/publisher';
 import { createLogger } from './logger';
+import { DynamoIdempotencyRepository } from './repositories/idempotency';
 import { DynamoInventoryRepository } from './repositories/inventory';
+import { DynamoOrderCreationWriter } from './repositories/orderCreation';
 import { DynamoOrdersRepository } from './repositories/orders';
 
 const config = loadConfig();
 const logger = createLogger(config.logLevel);
 const clients = createDynamoClients(config);
 
+const inventory = new DynamoInventoryRepository(clients, config.inventoryTable);
 const app = createApp({
-  inventory: new DynamoInventoryRepository(clients, config.inventoryTable),
+  inventory,
   orders: new DynamoOrdersRepository(clients, config.ordersTable),
-  publisher: new NoopOrderEventsPublisher(),
+  idempotency: new DynamoIdempotencyRepository(clients, config.idempotencyTable),
+  writer: new DynamoOrderCreationWriter(
+    clients,
+    {
+      inventory: config.inventoryTable,
+      orders: config.ordersTable,
+      outbox: config.outboxTable,
+      idempotency: config.idempotencyTable,
+    },
+    config.txRetry,
+    (productId) => inventory.getRawItem(productId),
+    {
+      onRetry: ({ attempt, delayMs, reason }) =>
+        logger.debug({ attempt, delayMs, reason }, 'order transaction retry'),
+    },
+  ),
+  outboxPendingShards: config.outboxPendingShards,
+  idempotencyTtlSeconds: config.idempotencyTtlSeconds,
   logger,
 });
 

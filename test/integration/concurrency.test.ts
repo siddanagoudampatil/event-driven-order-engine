@@ -68,7 +68,7 @@ describe.skipIf(!inject('localstackReachable'))('concurrency: no oversell (Local
     expect(await h.readInventory('FLASH-001')).toMatchObject({ reserved: 0, available: STOCK });
 
     const { logger, lines } = captureLogger();
-    const base = await h.startApp(h.orders, logger);
+    const base = await h.startApp({ logger });
     const bodies = Array.from({ length: TOTAL_REQUESTS }, (_, i) => ({
       customerId: `load-${i}`,
       items: [{ productId: 'FLASH-001', quantity: 1 }],
@@ -88,6 +88,10 @@ describe.skipIf(!inject('localstackReachable'))('concurrency: no oversell (Local
     const created = responses.filter((x) => x.status === 201).map((x) => String(x.body['orderId']));
     const stored = await Promise.all(created.map((id) => h.orders.get(id, { consistent: true })));
     const storedCount = stored.filter((o) => o !== undefined).length;
+    // Milestone 2: the order and its ORDER_CREATED outbox record commit in the same transaction.
+    const outbox = await h.scanAll(h.tables.outbox);
+    const outboxPerOrder = new Map<string, number>();
+    for (const r of outbox) outboxPerOrder.set(String(r['orderId']), (outboxPerOrder.get(String(r['orderId'])) ?? 0) + 1);
 
     const evidence = new Map<string, number>();
     for (const l of lines.filter((x) => x['msg'] === 'insufficient stock')) {
@@ -106,6 +110,7 @@ describe.skipIf(!inject('localstackReachable'))('concurrency: no oversell (Local
         ...[...byStatus].sort().map(([status, n]) => `  HTTP ${status}: ${n}`),
         `  409 evidence: ${[...evidence].map(([k, n]) => `${k}=${n}`).join(', ') || 'none logged'}`,
         `  distinct 201 orderIds: ${new Set(created).size}; stored orders (consistent read): ${storedCount}`,
+        `  outbox records: ${outbox.length} (orders with exactly one: ${created.filter((id) => outboxPerOrder.get(id) === 1).length})`,
         `  final FLASH-001 (consistent read): stock=${final?.stock} reserved=${final?.reserved} available=${final?.available}`,
         ...failures.slice(0, 5).map((f) => `  error log: ${JSON.stringify(f).slice(0, 600)}`),
         '',
@@ -126,6 +131,11 @@ describe.skipIf(!inject('localstackReachable'))('concurrency: no oversell (Local
     expect(new Set(created).size).toBe(STOCK);
     expect(storedCount).toBe(STOCK);
     expect(stored.every((o) => o?.items.length === 1 && o.items[0]?.quantity === 1)).toBe(true);
+
+    // Each 201 order has exactly one outbox record, and rejected requests wrote none.
+    expect(outbox).toHaveLength(STOCK);
+    for (const id of created) expect(outboxPerOrder.get(id)).toBe(1);
+    expect(outbox.every((r) => r['eventType'] === 'ORDER_CREATED' && typeof r['pendingShard'] === 'string')).toBe(true);
 
     expect(final).toMatchObject({ stock: STOCK, reserved: STOCK, available: 0 });
   });

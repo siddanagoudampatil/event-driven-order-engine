@@ -33,7 +33,16 @@ const EnvSchema = z.object({
   AWS_REGION: z.string().trim().min(1).default('us-east-1'),
   INVENTORY_TABLE: z.string().trim().min(1).default('Inventory'),
   ORDERS_TABLE: z.string().trim().min(1).default('Orders'),
+  OUTBOX_TABLE: z.string().trim().min(1).default('Outbox'),
+  IDEMPOTENCY_TABLE: z.string().trim().min(1).default('IdempotencyKeys'),
   ORDER_EVENTS_QUEUE: z.string().trim().min(1).default('order-events-queue'),
+  /** Pending outbox records are spread over this many GSI partitions to avoid one hot key. */
+  OUTBOX_PENDING_SHARDS: z.coerce.number().int().min(1).max(64).default(4),
+  IDEMPOTENCY_TTL_HOURS: z.coerce.number().int().min(1).max(24 * 30).default(24),
+  /** Bounded retries (full jitter) for transaction conflicts, in-progress and throttling. */
+  TX_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(8),
+  TX_BASE_DELAY_MS: z.coerce.number().int().min(1).max(5_000).default(25),
+  TX_MAX_DELAY_MS: z.coerce.number().int().min(1).max(30_000).default(1_000),
   PORT: z.coerce.number().int().min(0).max(65535).default(3000),
   DYNAMODB_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(100).max(120_000).default(10_000),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
@@ -47,11 +56,22 @@ export interface AppConfig {
   readonly region: string;
   readonly inventoryTable: string;
   readonly ordersTable: string;
+  readonly outboxTable: string;
+  readonly idempotencyTable: string;
   readonly orderEventsQueue: string;
+  readonly outboxPendingShards: number;
+  readonly idempotencyTtlSeconds: number;
+  readonly txRetry: TxRetryPolicy;
   readonly port: number;
   /** Per-attempt socket timeout for DynamoDB calls. A timed-out write is treated as ambiguous. */
   readonly dynamoRequestTimeoutMs: number;
   readonly logLevel: z.infer<typeof EnvSchema>['LOG_LEVEL'];
+}
+
+export interface TxRetryPolicy {
+  readonly maxAttempts: number;
+  readonly baseDelayMs: number;
+  readonly maxDelayMs: number;
 }
 
 export function isLocalStackEndpoint(endpoint: string | undefined): boolean {
@@ -92,7 +112,16 @@ export function parseConfig(env: NodeJS.ProcessEnv): AppConfig {
     region: parsed.AWS_REGION,
     inventoryTable: parsed.INVENTORY_TABLE,
     ordersTable: parsed.ORDERS_TABLE,
+    outboxTable: parsed.OUTBOX_TABLE,
+    idempotencyTable: parsed.IDEMPOTENCY_TABLE,
     orderEventsQueue: parsed.ORDER_EVENTS_QUEUE,
+    outboxPendingShards: parsed.OUTBOX_PENDING_SHARDS,
+    idempotencyTtlSeconds: parsed.IDEMPOTENCY_TTL_HOURS * 3600,
+    txRetry: {
+      maxAttempts: parsed.TX_MAX_ATTEMPTS,
+      baseDelayMs: parsed.TX_BASE_DELAY_MS,
+      maxDelayMs: parsed.TX_MAX_DELAY_MS,
+    },
     port: parsed.PORT,
     dynamoRequestTimeoutMs: parsed.DYNAMODB_REQUEST_TIMEOUT_MS,
     logLevel: parsed.LOG_LEVEL,
