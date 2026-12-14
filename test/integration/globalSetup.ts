@@ -1,4 +1,4 @@
-import type { TestProject } from 'vitest/node';
+import type { TestProject } from 'vitest/node' with { 'resolution-mode': 'import' };
 import { loadConfig } from '../../src/config';
 import { decideIntegrationRun, parseRequireLocalstack } from './localstackGate';
 

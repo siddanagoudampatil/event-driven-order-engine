@@ -1,8 +1,11 @@
 {
   "compilerOptions": {
     "target": "ES2022",
-    "module": "commonjs",
-    "moduleResolution": "node",
+    "module": "node16",
+    "moduleResolution": "node16",
+    // Resolve package.json "imports" (#src/*, #test/*, #scripts/*) to the TypeScript sources.
+    // Plain Node uses the default target (dist/) when running the build.
+    "customConditions": ["source"],
     "lib": ["ES2022"],
     "noEmit": true,
     "strict": true,
