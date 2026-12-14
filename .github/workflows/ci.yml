@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A newer push to the same PR or branch cancels the run it supersedes.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Node ${{ matrix.node-version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # 20.19.0 is the lowest version in package.json engines; 24.x is the current LTS line.
+        node-version: ['20.19.0', '24.x']
+    env:
+      LOCALSTACK_CONTAINER: oe_ci_localstack
+      # Isolated port, never the 4566 that docker-compose.yml uses.
+      AWS_ENDPOINT: http://localhost:4577
+      # Fail, rather than skip, if LocalStack is unreachable (test/integration/localstackGate.ts).
+      REQUIRE_LOCALSTACK: '1'
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Started right after checkout so LocalStack boots while dependencies install.
+      # Same image, services and read-only init hook as docker-compose.yml, but its own name and port.
+      - name: Start isolated LocalStack 4.4.0
+        run: |
+          docker run -d --name "$LOCALSTACK_CONTAINER" -p 4577:4566 \
+            -e SERVICES=sqs,dynamodb -e AWS_DEFAULT_REGION=us-east-1 \
+            -v "$GITHUB_WORKSPACE/scripts/localstack-init.sh:/etc/localstack/init/ready.d/localstack-init.sh:ro" \
+            localstack/localstack:4.4.0
+
+      - name: Set up Node ${{ matrix.node-version }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Show Node and npm versions
+        run: |
+          echo "node $(node --version)"
+          echo "npm $(npm --version)"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit dependencies (high and critical fail)
+        run: npm audit --audit-level=high
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Wait for LocalStack
+        run: scripts/ci/wait-for-localstack.sh "$LOCALSTACK_CONTAINER" "$AWS_ENDPOINT"
+
+      # default: readable per-file log; github-actions: failure annotations; json: input to the
+      # no-skip check below. --allowOnly=false fails the run if a .only slipped in.
+      - name: Test (unit + integration)
+        run: >-
+          npm test --
+          --allowOnly=false
+          --reporter=default
+          --reporter=github-actions
+          --reporter=json --outputFile.json=vitest-report.json
+
+      - name: Check that no test was skipped or excluded
+        if: ${{ !cancelled() && hashFiles('vitest-report.json') != '' }}
+        run: node scripts/ci/check-vitest-report.mjs vitest-report.json
+
+      - name: LocalStack logs
+        if: failure()
+        run: docker logs "$LOCALSTACK_CONTAINER" || true
+
+      - name: Remove LocalStack container
+        if: always()
+        run: docker rm -f "$LOCALSTACK_CONTAINER" || true
