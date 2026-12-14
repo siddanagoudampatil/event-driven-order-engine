@@ -28,6 +28,11 @@ export function loadEnvFile(path = resolve(process.cwd(), '.env')): void {
   if (existsSync(path)) process.loadEnvFile(path);
 }
 
+/** Defaults shared with OrderService, so a caller that omits them gets the same values. */
+export const DEFAULT_RESERVATION_TIMEOUT_MS = 900_000;
+export const DEFAULT_RECONCILE_SHARDS = 4;
+const MAX_TIMEOUT_MS = 7 * 24 * 3_600_000;
+
 const EnvSchema = z.object({
   AWS_ENDPOINT: z.string().trim().default('http://localhost:4566'),
   AWS_REGION: z.string().trim().min(1).default('us-east-1'),
@@ -65,6 +70,21 @@ const EnvSchema = z.object({
   /** Includes time queued for one of the client's 50 sockets, not only the TCP connect (see clients.ts). */
   DYNAMODB_CONNECTION_TIMEOUT_MS: z.coerce.number().int().min(100).max(120_000).default(10_000),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
+  /** Simulated provider's own attempt store, shared by the worker and the reconciler. */
+  PAYMENT_ATTEMPTS_TABLE: z.string().trim().min(1).default('PaymentAttempts'),
+  /** ORDER_CANCELLED events (no consumer in this milestone); the payment worker never reads it. */
+  ORDER_LIFECYCLE_QUEUE: z.string().trim().min(1).default('order-lifecycle-events'),
+  /** An INVENTORY_RESERVED order not claimed for payment by createdAt + this is cancelled. */
+  RESERVATION_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(MAX_TIMEOUT_MS).default(DEFAULT_RESERVATION_TIMEOUT_MS),
+  /** A PAYMENT_PENDING order is checked against the provider this long after it was claimed. */
+  PAYMENT_PENDING_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(MAX_TIMEOUT_MS).default(1_800_000),
+  /** Simulated provider: an IN_FLIGHT attempt older than this can no longer charge and may be voided. */
+  PAYMENT_ATTEMPT_WINDOW_MS: z.coerce.number().int().min(100).max(86_400_000).default(60_000),
+  /** Reconciler: sleep between passes, and candidates per shard per pass. */
+  RECONCILER_INTERVAL_MS: z.coerce.number().int().min(100).max(3_600_000).default(30_000),
+  RECONCILER_BATCH_SIZE: z.coerce.number().int().min(1).max(100).default(25),
+  /** Live orders are spread over this many ReconcileByDeadline partitions (R#0..R#n-1). */
+  RECONCILE_SHARDS: z.coerce.number().int().min(1).max(64).default(DEFAULT_RECONCILE_SHARDS),
 });
 
 export interface AppConfig {
@@ -93,6 +113,19 @@ export interface AppConfig {
   /** Time allowed to obtain a connected socket, including the wait for a free pooled socket. */
   readonly dynamoConnectionTimeoutMs: number;
   readonly logLevel: z.infer<typeof EnvSchema>['LOG_LEVEL'];
+  readonly paymentAttemptsTable: string;
+  readonly orderLifecycleQueue: string;
+  /** Simulated provider: age after which an unfinished attempt is dead and can be voided. */
+  readonly paymentAttemptWindowMs: number;
+  readonly reconciliation: ReconciliationSettings;
+}
+
+export interface ReconciliationSettings {
+  readonly reservationTimeoutMs: number;
+  readonly paymentPendingTimeoutMs: number;
+  readonly shards: number;
+  readonly intervalMs: number;
+  readonly batchSize: number;
 }
 
 export interface WorkerSettings {
@@ -133,6 +166,19 @@ export function parseConfig(env: NodeJS.ProcessEnv): AppConfig {
   if (parsed.WORKER_WAIT_TIME_SECONDS * 1000 + 5_000 > parsed.SQS_REQUEST_TIMEOUT_MS) {
     throw new Error(
       `WORKER_WAIT_TIME_SECONDS (${parsed.WORKER_WAIT_TIME_SECONDS}s) + 5s must fit within SQS_REQUEST_TIMEOUT_MS (${parsed.SQS_REQUEST_TIMEOUT_MS}ms)`,
+    );
+  }
+
+  // The reconciler must not look at a payment while the worker may still be processing it, and the
+  // provider must be able to void an unfinished attempt by the time the reconciler asks.
+  if (parsed.PAYMENT_PENDING_TIMEOUT_MS <= parsed.WORKER_MAX_PROCESSING_SECONDS * 1000) {
+    throw new Error(
+      `PAYMENT_PENDING_TIMEOUT_MS (${parsed.PAYMENT_PENDING_TIMEOUT_MS}ms) must exceed WORKER_MAX_PROCESSING_SECONDS (${parsed.WORKER_MAX_PROCESSING_SECONDS}s)`,
+    );
+  }
+  if (parsed.PAYMENT_PENDING_TIMEOUT_MS <= parsed.PAYMENT_ATTEMPT_WINDOW_MS) {
+    throw new Error(
+      `PAYMENT_PENDING_TIMEOUT_MS (${parsed.PAYMENT_PENDING_TIMEOUT_MS}ms) must exceed PAYMENT_ATTEMPT_WINDOW_MS (${parsed.PAYMENT_ATTEMPT_WINDOW_MS}ms)`,
     );
   }
 
@@ -181,6 +227,16 @@ export function parseConfig(env: NodeJS.ProcessEnv): AppConfig {
     dynamoRequestTimeoutMs: parsed.DYNAMODB_REQUEST_TIMEOUT_MS,
     dynamoConnectionTimeoutMs: parsed.DYNAMODB_CONNECTION_TIMEOUT_MS,
     logLevel: parsed.LOG_LEVEL,
+    paymentAttemptsTable: parsed.PAYMENT_ATTEMPTS_TABLE,
+    orderLifecycleQueue: parsed.ORDER_LIFECYCLE_QUEUE,
+    paymentAttemptWindowMs: parsed.PAYMENT_ATTEMPT_WINDOW_MS,
+    reconciliation: {
+      reservationTimeoutMs: parsed.RESERVATION_TIMEOUT_MS,
+      paymentPendingTimeoutMs: parsed.PAYMENT_PENDING_TIMEOUT_MS,
+      shards: parsed.RECONCILE_SHARDS,
+      intervalMs: parsed.RECONCILER_INTERVAL_MS,
+      batchSize: parsed.RECONCILER_BATCH_SIZE,
+    },
   };
 }
 
