@@ -6,6 +6,7 @@ import {
   IdempotencyKeyReusedError,
   InsufficientStockError,
   InventoryContentionError,
+  InventoryReadUnavailableError,
   ProductNotFoundError,
   TooManyItemsError,
 } from './errors';
@@ -189,6 +190,11 @@ const errorHandler: ErrorRequestHandler = (err: unknown, _req, res, next) => {
   }
   if (err instanceof InventoryContentionError) {
     log.warn({ err }, 'inventory contention');
+    res.status(503).setHeader('Retry-After', '1').json({ error: 'SERVICE_UNAVAILABLE', requestId });
+    return;
+  }
+  if (err instanceof InventoryReadUnavailableError) {
+    log.warn({ err }, 'inventory read unavailable');
     res.status(503).setHeader('Retry-After', '1').json({ error: 'SERVICE_UNAVAILABLE', requestId });
     return;
   }

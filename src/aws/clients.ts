@@ -24,8 +24,16 @@ export interface DynamoClients {
 export function buildDynamoClientConfig(config: AppConfig): DynamoDBClientConfig {
   const base: DynamoDBClientConfig = {
     region: config.region,
-    // Explicit timeouts so a hung call surfaces as an error instead of stalling the request.
-    requestHandler: { connectionTimeout: 3_000, requestTimeout: config.dynamoRequestTimeoutMs },
+    // connectionTimeout: the SDK (@smithy/node-http-handler) starts this timer when the request is
+    // issued, before the agent assigns a socket. With the default pool (keep-alive, 50 sockets per
+    // client), a burst queues inside the client, and that queue wait counts against this limit.
+    // 3 s turned queue wait into spurious connection errors on a GitHub runner (a 500-request burst
+    // took 4.5 s), so the default is 10 s and DYNAMODB_CONNECTION_TIMEOUT_MS overrides it. The pool
+    // stays at 50: more sockets made LocalStack drop connections, which surfaces as ambiguous writes.
+    requestHandler: {
+      connectionTimeout: config.dynamoConnectionTimeoutMs,
+      requestTimeout: config.dynamoRequestTimeoutMs,
+    },
   };
   if (config.endpoint !== undefined) base.endpoint = config.endpoint;
   // Dummy credentials only for a recognized local LocalStack endpoint; otherwise the SDK's

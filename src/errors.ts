@@ -89,6 +89,22 @@ export class InventoryContentionError extends DomainError {
 }
 
 /**
+ * The price lookup that runs before the order transaction could not get a connection to DynamoDB
+ * within DYNAMODB_CONNECTION_TIMEOUT_MS (see isConnectionNotEstablished). The read was never sent
+ * and the transaction never started, so nothing was written. Safe for the client to retry. Maps to
+ * 503.
+ */
+export class InventoryReadUnavailableError extends DomainError {
+  readonly code = 'INVENTORY_READ_UNAVAILABLE';
+  constructor(
+    readonly productIds: readonly string[],
+    options?: { cause?: unknown },
+  ) {
+    super('Inventory price lookup could not connect to DynamoDB', options);
+  }
+}
+
+/**
  * The write was definitely NOT applied, but the cause could not be attributed to stock
  * (e.g. a transaction cancellation without usable reasons, a failed condition whose item image
  * shows enough stock, a validation or access error). Never mapped to 409. Maps to 500.

@@ -9,6 +9,7 @@ import {
   IdempotencyKeyReusedError,
   InsufficientStockError,
   InventoryContentionError,
+  InventoryReadUnavailableError,
   OrderAlreadyExistsError,
   OrderNotCreatedError,
 } from '../errors';
@@ -19,6 +20,7 @@ import {
   isActive,
   type IdempotencyRepository,
 } from '../repositories/idempotency';
+import { isConnectionNotEstablished } from '../repositories/dynamoErrors';
 import type { InventoryRepository } from '../repositories/inventory';
 import type { OrderCreationAttempt, OrderCreationWriter } from '../repositories/orderCreation';
 import type { OrdersRepository } from '../repositories/orders';
@@ -102,7 +104,12 @@ export class OrderService {
 
     // Prices are read before the transaction and are not part of it: a price change in between is
     // accepted. Unknown products fail here (404) before anything is written.
-    const prices = await this.deps.inventory.getPrices(lines.map((l) => l.productId));
+    const productIds = lines.map((l) => l.productId);
+    const prices = await this.deps.inventory.getPrices(productIds).catch((err: unknown) => {
+      // Never sent, and nothing has been written yet: answer 503 instead of an internal error.
+      if (isConnectionNotEstablished(err)) throw new InventoryReadUnavailableError(productIds, { cause: err });
+      throw err;
+    });
     const { items, totalAmountCents } = priceLines(lines, prices);
 
     const orderId = this.newId();
