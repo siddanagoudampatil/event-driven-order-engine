@@ -39,7 +39,8 @@ import {
   type OrderCreationTables,
   type OrderCreationWriter,
 } from '#src/repositories/orderCreation';
-import { DynamoOrdersRepository } from '#src/repositories/orders';
+import { DynamoOrderTransitions, type PaymentClaimRepository } from '#src/repositories/orderTransitions';
+import { DynamoOrdersRepository, type OrdersRepository } from '#src/repositories/orders';
 import type { Inventory } from '#src/types';
 import { seedInventory, type SeedProduct } from '#scripts/seedData';
 
@@ -67,6 +68,7 @@ export class Harness {
   readonly writer: DynamoOrderCreationWriter;
   readonly processedEventsTable: string;
   readonly saga: DynamoSagaRepository;
+  readonly transitions: DynamoOrderTransitions;
   readonly sqs: SQSClient;
   readonly queueName: string;
   readonly dlqName: string;
@@ -120,7 +122,23 @@ export class Harness {
     this.sqs = createSqsClient(this.config);
     this.saga = new DynamoSagaRepository(
       this.clients,
-      { inventory: this.tables.inventory, orders: this.tables.orders, processedEvents: this.processedEventsTable },
+      {
+        inventory: this.tables.inventory,
+        orders: this.tables.orders,
+        processedEvents: this.processedEventsTable,
+        outbox: this.tables.outbox,
+        outboxPendingShards: this.config.outboxPendingShards,
+      },
+      this.config.txRetry,
+    );
+    this.transitions = new DynamoOrderTransitions(
+      this.clients,
+      { inventory: this.tables.inventory, orders: this.tables.orders, outbox: this.tables.outbox },
+      {
+        paymentPendingTimeoutMs: this.config.reconciliation.paymentPendingTimeoutMs,
+        reconcileShards: this.config.reconciliation.shards,
+        outboxPendingShards: this.config.outboxPendingShards,
+      },
       this.config.txRetry,
     );
     this.writer = new DynamoOrderCreationWriter(this.clients, this.tables, this.config.txRetry, (id) =>
@@ -241,6 +259,7 @@ export class Harness {
       outboxTable: this.tables.outbox,
       shards: this.config.outboxPendingShards,
       sender: new SqsMessageSender(this.sqs, this.queueUrl),
+      routes: { ORDER_CANCELLED: new SqsMessageSender(this.sqs, this.lifecycleQueueUrl) },
       log: createLogger(testLogLevel()),
       pageSize: this.config.relay.pageSize,
       ...overrides,
@@ -248,13 +267,23 @@ export class Harness {
   }
 
   makeWorker(
-    options: { gateway?: PaymentGateway; saga?: SagaRepository; logger?: Logger; settings?: Partial<WorkerSettings> } = {},
+    options: {
+      gateway?: PaymentGateway;
+      saga?: SagaRepository;
+      claims?: PaymentClaimRepository;
+      orders?: OrdersRepository;
+      now?: () => Date;
+      logger?: Logger;
+      settings?: Partial<WorkerSettings>;
+    } = {},
   ): PaymentWorker {
     return new PaymentWorker({
       sqs: this.sqs,
       queueUrl: this.queueUrl,
-      orders: this.orders,
+      orders: options.orders ?? this.orders,
       saga: options.saga ?? this.saga,
+      claims: options.claims ?? this.transitions,
+      ...(options.now !== undefined ? { now: options.now } : {}),
       gateway: options.gateway ?? new SimulatedPaymentGateway(this.config.paymentDeclineAboveCents),
       settings: { ...this.config.worker, ...options.settings },
       log: options.logger ?? createLogger(testLogLevel()),

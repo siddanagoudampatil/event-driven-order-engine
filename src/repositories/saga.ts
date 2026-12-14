@@ -8,7 +8,7 @@ import { z } from 'zod';
 import type { TxRetryPolicy } from '#src/config';
 import { WriteRejectedError } from '#src/errors';
 import type { Order } from '#src/types';
-import { inventoryUpdateAction } from './inventoryActions';
+import { cancellationActions, paidAction } from './orderTransitions';
 import { executeTransaction, TransactionCancelledError, type ExecuteOptions } from './transactions';
 
 export const ProcessedEventSchema = z.strictObject({
@@ -24,6 +24,9 @@ export interface SagaTables {
   readonly inventory: string;
   readonly orders: string;
   readonly processedEvents: string;
+  readonly outbox: string;
+  /** For the ORDER_CANCELLED outbox record a decline writes. */
+  readonly outboxPendingShards: number;
 }
 
 export type SagaDecision =
@@ -43,26 +46,29 @@ export class EventAlreadyProcessedError extends Error {
   override readonly name = 'EventAlreadyProcessedError';
 }
 
-/** The order is no longer INVENTORY_RESERVED. Nothing was written. */
+/** The order is no longer PAYMENT_PENDING. Nothing was written. */
 export class OrderStateConflictError extends Error {
   override readonly name = 'OrderStateConflictError';
 }
 
 /**
- * The payment step as ONE TransactWriteItems:
+ * The payment step's outcome as ONE TransactWriteItems. The worker has already claimed the order
+ * (INVENTORY_RESERVED -> PAYMENT_PENDING) before calling the provider.
  *
  * Approved:  Put ProcessedEvents(eventId)        IF attribute_not_exists(eventId)
  *            Update order -> PAID, paidAt, paymentReference
- *                                               IF status = INVENTORY_RESERVED
+ *                                               IF status = PAYMENT_PENDING
  * Declined:  Put ProcessedEvents(eventId)        IF attribute_not_exists(eventId)
  *            Update order -> CANCELLED, cancelReason, cancelledAt
- *                                               IF status = INVENTORY_RESERVED
+ *                                               IF status = PAYMENT_PENDING
  *            per line: reserved -= q, available += q
  *                                               IF attribute_exists(productId) AND reserved >= q
+ *            Put Outbox ORDER_CANCELLED          IF attribute_not_exists(eventId)
  *
  * Stock can be released at most once: the release commits only together with the status change
- * away from INVENTORY_RESERVED and with the ProcessedEvents record, and both conditions fail on any
- * later attempt. 1 + 1 + 97 lines = 99 actions, within the 100-action limit.
+ * away from PAYMENT_PENDING (which the reconciler's writes also condition on) and with the
+ * ProcessedEvents record. 1 + 1 + 97 lines + 1 = 100 actions, exactly the transaction limit.
+ * Both moves also remove the order from the ReconcileByDeadline index.
  */
 export function buildSagaTransaction(
   tables: SagaTables,
@@ -87,42 +93,11 @@ export function buildSagaTransaction(
     },
   ];
   if (decision.outcome === 'PAID') {
-    items.push({
-      Update: {
-        TableName: tables.orders,
-        Key: { orderId: order.orderId },
-        UpdateExpression: 'SET #s = :paid, paidAt = :now, paymentReference = :ref, updatedAt = :now',
-        ConditionExpression: '#s = :reserved',
-        ExpressionAttributeNames: { '#s': 'status' },
-        ExpressionAttributeValues: {
-          ':paid': 'PAID',
-          ':reserved': 'INVENTORY_RESERVED',
-          ':now': now,
-          ':ref': decision.paymentReference,
-        },
-      },
-    });
+    items.push(paidAction(tables.orders, order.orderId, decision.paymentReference, now));
   } else {
-    items.push({
-      Update: {
-        TableName: tables.orders,
-        Key: { orderId: order.orderId },
-        UpdateExpression: 'SET #s = :cancelled, cancelledAt = :now, cancelReason = :reason, updatedAt = :now',
-        ConditionExpression: '#s = :reserved',
-        ExpressionAttributeNames: { '#s': 'status' },
-        ExpressionAttributeValues: {
-          ':cancelled': 'CANCELLED',
-          ':reserved': 'INVENTORY_RESERVED',
-          ':now': now,
-          ':reason': decision.cancelReason,
-        },
-      },
-    });
-    for (const item of order.items) {
-      items.push(
-        inventoryUpdateAction(tables.inventory, 'release', { productId: item.productId, quantity: item.quantity }, now),
-      );
-    }
+    items.push(
+      ...cancellationActions(tables, order, 'PAYMENT_PENDING', decision.cancelReason, now, tables.outboxPendingShards),
+    );
   }
   return { ClientRequestToken: clientRequestToken, TransactItems: items };
 }
@@ -167,9 +142,9 @@ export class DynamoSagaRepository implements SagaRepository {
       const codes = err.reasons?.map((r) => r.Code ?? 'None');
       if (codes?.[0] === 'ConditionalCheckFailed') throw new EventAlreadyProcessedError(step.eventId, { cause: err });
       if (codes?.[1] === 'ConditionalCheckFailed') {
-        throw new OrderStateConflictError(`order ${step.order.orderId} is not INVENTORY_RESERVED`, { cause: err });
+        throw new OrderStateConflictError(`order ${step.order.orderId} is not PAYMENT_PENDING`, { cause: err });
       }
-      const failedLine = codes?.findIndex((c, i) => i >= 2 && c === 'ConditionalCheckFailed') ?? -1;
+      const failedLine = codes?.findIndex((c, i) => i >= 2 && i < 2 + productIds.length && c === 'ConditionalCheckFailed') ?? -1;
       throw new WriteRejectedError(
         'sagaPayment',
         productIds,

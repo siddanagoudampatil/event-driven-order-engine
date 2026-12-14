@@ -66,8 +66,9 @@ describe.skipIf(!inject('localstackReachable'))('concurrency + payment saga (Loc
     expect(gateway.effects).toBe(STOCK);
     expect(await h.scanAll(h.processedEventsTable)).toHaveLength(STOCK);
 
-    // Duplicate delivery of every event: no counter moves.
-    const outbox = await h.scanAll(h.tables.outbox);
+    // Duplicate delivery of every ORDER_CREATED event: no counter moves. (Declines also wrote
+    // ORDER_CANCELLED records; those go to the lifecycle queue, not to the payment worker.)
+    const outbox = (await h.scanAll(h.tables.outbox)).filter((r) => r['eventType'] === 'ORDER_CREATED');
     for (const r of outbox) await h.sendRaw(JSON.stringify(toEnvelope(OutboxRecordSchema.parse(r))));
     const again = await h.drainWorker(h.makeWorker({ gateway }), { timeoutMs: 60_000 });
     expect(again).toHaveLength(STOCK);

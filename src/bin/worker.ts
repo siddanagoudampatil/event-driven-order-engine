@@ -2,6 +2,8 @@ import { createDynamoClients, createSqsClient, resolveQueueUrl } from '#src/aws/
 import { loadConfig } from '#src/config';
 import { createLogger } from '#src/logger';
 import { SimulatedPaymentGateway } from '#src/payments/paymentGateway';
+import { DynamoPaymentAttemptStore } from '#src/payments/paymentAttemptStore';
+import { DynamoOrderTransitions } from '#src/repositories/orderTransitions';
 import { DynamoOrdersRepository } from '#src/repositories/orders';
 import { DynamoSagaRepository } from '#src/repositories/saga';
 import { PaymentWorker } from '#src/worker/paymentWorker';
@@ -19,10 +21,30 @@ async function main(): Promise<void> {
     orders: new DynamoOrdersRepository(dynamo, config.ordersTable),
     saga: new DynamoSagaRepository(
       dynamo,
-      { inventory: config.inventoryTable, orders: config.ordersTable, processedEvents: config.processedEventsTable },
+      {
+        inventory: config.inventoryTable,
+        orders: config.ordersTable,
+        processedEvents: config.processedEventsTable,
+        outbox: config.outboxTable,
+        outboxPendingShards: config.outboxPendingShards,
+      },
       config.txRetry,
     ),
-    gateway: new SimulatedPaymentGateway(config.paymentDeclineAboveCents),
+    claims: new DynamoOrderTransitions(
+      dynamo,
+      { inventory: config.inventoryTable, orders: config.ordersTable, outbox: config.outboxTable },
+      {
+        paymentPendingTimeoutMs: config.reconciliation.paymentPendingTimeoutMs,
+        reconcileShards: config.reconciliation.shards,
+        outboxPendingShards: config.outboxPendingShards,
+      },
+      config.txRetry,
+    ),
+    // Attempts live in DynamoDB, so the reconciler process sees the same outcomes.
+    gateway: new SimulatedPaymentGateway(config.paymentDeclineAboveCents, {
+      store: new DynamoPaymentAttemptStore(dynamo.doc, config.paymentAttemptsTable),
+      attemptWindowMs: config.paymentAttemptWindowMs,
+    }),
     settings: config.worker,
     log,
   });

@@ -3,7 +3,7 @@ import { QueryCommand, UpdateCommand, type DynamoDBDocumentClient } from '@aws-s
 import { allPendingShards, toEnvelope } from '#src/domain/events';
 import type { Logger } from '#src/logger';
 import { errorName } from '#src/repositories/dynamoErrors';
-import { OutboxRecordSchema, type OutboxRecord } from '#src/types';
+import { OutboxRecordSchema, type OrderEventType, type OutboxRecord } from '#src/types';
 
 export const PENDING_INDEX = 'PendingByShard';
 export const SQS_BATCH_LIMIT = 10;
@@ -56,7 +56,10 @@ export interface OutboxRelayDeps {
   readonly doc: DynamoDBDocumentClient;
   readonly outboxTable: string;
   readonly shards: number;
+  /** Destination for events without a route: ORDER_CREATED -> order-events-queue. */
   readonly sender: MessageSender;
+  /** Per-type destinations, e.g. ORDER_CANCELLED -> order-lifecycle-events. */
+  readonly routes?: Partial<Record<OrderEventType, MessageSender>>;
   readonly log: Logger;
   readonly pageSize: number;
   /** Test hook: runs after a batch is sent and before its pending flags are cleared. */
@@ -154,9 +157,26 @@ export class OutboxRelay {
     return records;
   }
 
+  /** Sends each record to its event type's destination; one SendMessageBatch per destination. */
   private async publishBatch(records: readonly OutboxRecord[]): Promise<RelayRunResult> {
+    const groups = new Map<MessageSender, OutboxRecord[]>();
+    for (const r of records) {
+      const sender = this.deps.routes?.[r.eventType] ?? this.deps.sender;
+      groups.set(sender, [...(groups.get(sender) ?? []), r]);
+    }
+    let published = 0;
+    let failed = 0;
+    for (const [sender, group] of groups) {
+      const r = await this.publishGroup(sender, group);
+      published += r.published;
+      failed += r.failed;
+    }
+    return { published, failed };
+  }
+
+  private async publishGroup(sender: MessageSender, records: readonly OutboxRecord[]): Promise<RelayRunResult> {
     const byId = new Map(records.map((r) => [r.eventId, r]));
-    const result = await this.deps.sender.sendBatch(
+    const result = await sender.sendBatch(
       records.map((r) => ({ id: r.eventId, body: JSON.stringify(toEnvelope(r)), eventType: r.eventType })),
     );
     await this.deps.afterSend?.(result.successful);

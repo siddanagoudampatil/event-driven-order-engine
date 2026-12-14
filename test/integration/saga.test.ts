@@ -110,7 +110,8 @@ describe.skipIf(!inject('localstackReachable'))('payment saga worker against Loc
 
     const first = gateway();
     expect(await h.makeWorker({ gateway: first }).pollOnce(2)).toEqual(['retry']);
-    expect((await getOrder(orderId))['status']).toBe('INVENTORY_RESERVED');
+    // Claimed before the charge; the transient failure leaves the outcome unknown, so it stays pending.
+    expect((await getOrder(orderId))['status']).toBe('PAYMENT_PENDING');
 
     // A brand-new worker and gateway (no in-memory state): the receive count drives the retry.
     const second = gateway();
