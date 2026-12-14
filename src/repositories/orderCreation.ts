@@ -1,19 +1,19 @@
 import type { DynamoDBDocumentClient, TransactWriteCommandInput } from '@aws-sdk/lib-dynamodb';
-import type { TxRetryPolicy } from '../config';
-import type { ReservationLine } from '../domain/orderMath';
+import type { TxRetryPolicy } from '#src/config';
+import type { ReservationLine } from '#src/domain/orderMath';
 import {
   IdempotencyKeyConflictError,
   OrderAlreadyExistsError,
   TooManyItemsError,
   WriteRejectedError,
-} from '../errors';
+} from '#src/errors';
 import {
   DYNAMODB_TRANSACTION_ITEM_LIMIT,
   MAX_DISTINCT_PRODUCTS_PER_ORDER,
   type IdempotencyRecord,
   type Order,
   type OutboxRecord,
-} from '../types';
+} from '#src/types';
 import { explainInventoryConditionFailure, inventoryUpdateAction } from './inventoryActions';
 import { executeTransaction, TransactionCancelledError, type ExecuteOptions } from './transactions';
 

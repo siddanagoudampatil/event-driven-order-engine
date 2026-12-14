@@ -1,11 +1,11 @@
-import type { ReservationLine } from '../domain/orderMath';
+import type { ReservationLine } from '#src/domain/orderMath';
 import {
   InsufficientStockError,
   MalformedInventoryError,
   ProductNotFoundError,
   WriteRejectedError,
   type WriteOperation,
-} from '../errors';
+} from '#src/errors';
 import { hasItemImage, readNumberAttribute } from './dynamoErrors';
 import { parseInventoryItem } from './inventory';
 

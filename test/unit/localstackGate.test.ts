@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { decideIntegrationRun, parseRequireLocalstack } from '../integration/localstackGate';
+import { decideIntegrationRun, parseRequireLocalstack } from '#test/integration/localstackGate';
 
 describe('integration gate (REQUIRE_LOCALSTACK)', () => {
   it('REQUIRE_LOCALSTACK=1 turns an unreachable LocalStack into a failure instead of a skip', () => {

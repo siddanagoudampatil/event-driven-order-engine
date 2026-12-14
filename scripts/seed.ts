@@ -5,8 +5,8 @@
  *
  *   npm run seed
  */
-import { createDynamoClients } from '../src/aws/clients';
-import { loadConfig } from '../src/config';
+import { createDynamoClients } from '#src/aws/clients';
+import { loadConfig } from '#src/config';
 import { seedInventory } from './seedData';
 
 async function main(): Promise<void> {

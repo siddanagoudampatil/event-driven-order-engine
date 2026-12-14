@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { buildDynamoClientConfig } from '../../src/aws/clients';
-import { parseConfig } from '../../src/config';
-import { classifyWriteFailure } from '../../src/repositories/dynamoErrors';
+import { buildDynamoClientConfig } from '#src/aws/clients';
+import { parseConfig } from '#src/config';
+import { classifyWriteFailure } from '#src/repositories/dynamoErrors';
 
 describe('config', () => {
   it('defaults to LocalStack and the init-script resource names', () => {

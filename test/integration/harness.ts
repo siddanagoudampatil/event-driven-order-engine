@@ -19,29 +19,29 @@ import {
   type SQSClient,
 } from '@aws-sdk/client-sqs';
 import { PutCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
-import { createApp } from '../../src/app';
+import { createApp } from '#src/app';
 import {
   buildDynamoClientConfig,
   createDynamoClients,
   createSqsClient,
   type DynamoClients,
-} from '../../src/aws/clients';
-import { SimulatedPaymentGateway, type PaymentGateway } from '../../src/payments/paymentGateway';
-import { OutboxRelay, SqsMessageSender, type OutboxRelayDeps } from '../../src/relay/outboxRelay';
-import { DynamoSagaRepository, type SagaRepository } from '../../src/repositories/saga';
-import { PaymentWorker, type MessageOutcome } from '../../src/worker/paymentWorker';
-import { loadConfig, type AppConfig, type WorkerSettings } from '../../src/config';
-import { createLogger, type Logger } from '../../src/logger';
-import { DynamoIdempotencyRepository } from '../../src/repositories/idempotency';
-import { DynamoInventoryRepository } from '../../src/repositories/inventory';
+} from '#src/aws/clients';
+import { SimulatedPaymentGateway, type PaymentGateway } from '#src/payments/paymentGateway';
+import { OutboxRelay, SqsMessageSender, type OutboxRelayDeps } from '#src/relay/outboxRelay';
+import { DynamoSagaRepository, type SagaRepository } from '#src/repositories/saga';
+import { PaymentWorker, type MessageOutcome } from '#src/worker/paymentWorker';
+import { loadConfig, type AppConfig, type WorkerSettings } from '#src/config';
+import { createLogger, type Logger } from '#src/logger';
+import { DynamoIdempotencyRepository } from '#src/repositories/idempotency';
+import { DynamoInventoryRepository } from '#src/repositories/inventory';
 import {
   DynamoOrderCreationWriter,
   type OrderCreationTables,
   type OrderCreationWriter,
-} from '../../src/repositories/orderCreation';
-import { DynamoOrdersRepository } from '../../src/repositories/orders';
-import type { Inventory } from '../../src/types';
-import { seedInventory, type SeedProduct } from '../../scripts/seedData';
+} from '#src/repositories/orderCreation';
+import { DynamoOrdersRepository } from '#src/repositories/orders';
+import type { Inventory } from '#src/types';
+import { seedInventory, type SeedProduct } from '#scripts/seedData';
 
 export interface StartAppOptions {
   /** Wrap or replace the transaction writer to inject faults. */

@@ -1,10 +1,10 @@
-import { createDynamoClients, createSqsClient, resolveQueueUrl } from '../aws/clients';
-import { loadConfig } from '../config';
-import { createLogger } from '../logger';
-import { SimulatedPaymentGateway } from '../payments/paymentGateway';
-import { DynamoOrdersRepository } from '../repositories/orders';
-import { DynamoSagaRepository } from '../repositories/saga';
-import { PaymentWorker } from '../worker/paymentWorker';
+import { createDynamoClients, createSqsClient, resolveQueueUrl } from '#src/aws/clients';
+import { loadConfig } from '#src/config';
+import { createLogger } from '#src/logger';
+import { SimulatedPaymentGateway } from '#src/payments/paymentGateway';
+import { DynamoOrdersRepository } from '#src/repositories/orders';
+import { DynamoSagaRepository } from '#src/repositories/saga';
+import { PaymentWorker } from '#src/worker/paymentWorker';
 
 /** `npm run worker`: the payment step of the order saga, consuming ORDER_CREATED events. */
 async function main(): Promise<void> {

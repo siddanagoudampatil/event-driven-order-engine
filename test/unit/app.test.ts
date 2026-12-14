@@ -1,15 +1,15 @@
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createApp } from '../../src/app';
-import { InsufficientStockError, InventoryContentionError, ProductNotFoundError } from '../../src/errors';
-import { createLogger } from '../../src/logger';
-import { canonicalRequestHash, hashIdempotencyKey, type IdempotencyRepository } from '../../src/repositories/idempotency';
-import type { InventoryRepository } from '../../src/repositories/inventory';
-import type { OrderCreationWriter } from '../../src/repositories/orderCreation';
-import type { OrdersRepository } from '../../src/repositories/orders';
-import { MAX_DISTINCT_PRODUCTS_PER_ORDER, type IdempotencyRecord, type Order } from '../../src/types';
-import { MAX_RESPONSE_ISSUES } from '../../src/validation';
+import { createApp } from '#src/app';
+import { InsufficientStockError, InventoryContentionError, ProductNotFoundError } from '#src/errors';
+import { createLogger } from '#src/logger';
+import { canonicalRequestHash, hashIdempotencyKey, type IdempotencyRepository } from '#src/repositories/idempotency';
+import type { InventoryRepository } from '#src/repositories/inventory';
+import type { OrderCreationWriter } from '#src/repositories/orderCreation';
+import type { OrdersRepository } from '#src/repositories/orders';
+import { MAX_DISTINCT_PRODUCTS_PER_ORDER, type IdempotencyRecord, type Order } from '#src/types';
+import { MAX_RESPONSE_ISSUES } from '#src/validation';
 
 let server: Server | undefined;
 afterEach(async () => {

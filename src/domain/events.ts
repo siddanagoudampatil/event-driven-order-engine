@@ -5,7 +5,7 @@ import {
   type Order,
   type OrderEventEnvelope,
   type OutboxRecord,
-} from '../types';
+} from '#src/types';
 
 /** Stable shard for an event: spreads pending outbox records over `shards` GSI partitions. */
 export function pendingShardFor(eventId: string, shards: number): string {

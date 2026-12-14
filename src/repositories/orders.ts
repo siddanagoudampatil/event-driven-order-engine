@@ -1,5 +1,5 @@
 import { GetCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
-import { OrderSchema, type Order } from '../types';
+import { OrderSchema, type Order } from '#src/types';
 
 /**
  * Order reads. Orders are only ever written inside transactions: creation in

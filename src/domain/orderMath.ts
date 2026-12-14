@@ -1,5 +1,5 @@
-import { AmountOverflowError, TooManyItemsError } from '../errors';
-import { MAX_DISTINCT_PRODUCTS_PER_ORDER, type OrderItem } from '../types';
+import { AmountOverflowError, TooManyItemsError } from '#src/errors';
+import { MAX_DISTINCT_PRODUCTS_PER_ORDER, type OrderItem } from '#src/types';
 
 export interface ReservationLine {
   readonly productId: string;

@@ -5,9 +5,9 @@ import {
   type TransactWriteCommandInput,
 } from '@aws-sdk/lib-dynamodb';
 import { z } from 'zod';
-import type { TxRetryPolicy } from '../config';
-import { WriteRejectedError } from '../errors';
-import type { Order } from '../types';
+import type { TxRetryPolicy } from '#src/config';
+import { WriteRejectedError } from '#src/errors';
+import type { Order } from '#src/types';
 import { inventoryUpdateAction } from './inventoryActions';
 import { executeTransaction, TransactionCancelledError, type ExecuteOptions } from './transactions';
 

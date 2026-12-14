@@ -1,7 +1,7 @@
 import { BatchGetCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { describe, expect, it } from 'vitest';
-import { InventoryLookupIncompleteError, MalformedInventoryError, ProductNotFoundError } from '../../src/errors';
-import { DynamoInventoryRepository } from '../../src/repositories/inventory';
+import { InventoryLookupIncompleteError, MalformedInventoryError, ProductNotFoundError } from '#src/errors';
+import { DynamoInventoryRepository } from '#src/repositories/inventory';
 
 // Reservation/release writes moved into transactions in milestone 2; their shape and failure
 // classification are covered by test/unit/orderCreation.test.ts. This file keeps the read path.

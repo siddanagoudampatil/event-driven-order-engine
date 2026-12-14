@@ -6,23 +6,23 @@ import {
   type SQSClient,
 } from '@aws-sdk/client-sqs';
 import { z } from 'zod';
-import type { WorkerSettings } from '../config';
-import { AmbiguousWriteError, InventoryContentionError } from '../errors';
-import type { Logger } from '../logger';
+import type { WorkerSettings } from '#src/config';
+import { AmbiguousWriteError, InventoryContentionError } from '#src/errors';
+import type { Logger } from '#src/logger';
 import {
   paymentIdempotencyKey,
   TransientPaymentError,
   type PaymentGateway,
-} from '../payments/paymentGateway';
-import type { OrdersRepository } from '../repositories/orders';
+} from '#src/payments/paymentGateway';
+import type { OrdersRepository } from '#src/repositories/orders';
 import {
   EventAlreadyProcessedError,
   OrderStateConflictError,
   type SagaDecision,
   type SagaRepository,
-} from '../repositories/saga';
-import { OrderEventEnvelopeSchema, type OrderEventEnvelope } from '../types';
-import { describeIssues } from '../validation';
+} from '#src/repositories/saga';
+import { OrderEventEnvelopeSchema, type OrderEventEnvelope } from '#src/types';
+import { describeIssues } from '#src/validation';
 
 /**
  * What happened to one message. Only outcomes marked "ack" delete it; everything else leaves it

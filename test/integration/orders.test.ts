@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
 import { PutCommand } from '@aws-sdk/lib-dynamodb';
-import { AmbiguousWriteError } from '../../src/errors';
-import type { OrderCreationWriter } from '../../src/repositories/orderCreation';
+import { AmbiguousWriteError } from '#src/errors';
+import type { OrderCreationWriter } from '#src/repositories/orderCreation';
 import { Harness, postOrder } from './harness';
 
 /** Unique product ids per test so assertions never depend on another test's writes. */

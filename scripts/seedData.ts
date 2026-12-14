@@ -3,7 +3,7 @@
  * integration tests (which seed their own isolated tables).
  */
 import { PutCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
-import { InventorySchema, type Inventory } from '../src/types';
+import { InventorySchema, type Inventory } from '#src/types';
 
 export interface SeedProduct {
   readonly productId: string;
