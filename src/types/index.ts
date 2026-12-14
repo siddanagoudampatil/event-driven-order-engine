@@ -61,6 +61,8 @@ const safePositiveInt = (label: string) =>
 export const OrderStatusSchema = z.enum([
   'PENDING',
   'INVENTORY_RESERVED',
+  // Claimed by the payment worker before it calls the provider (see src/domain/orderLifecycle.ts).
+  'PAYMENT_PENDING',
   'INVENTORY_FAILED',
   'PAID',
   'COMPLETED',
@@ -101,6 +103,31 @@ export const OrderSchema = z.strictObject({
   cancelReason: z.string().min(1).optional(),
 });
 export type Order = z.infer<typeof OrderSchema>;
+
+/**
+ * Reconciliation bookkeeping stored on the Orders item but never returned by the API. While an
+ * order is INVENTORY_RESERVED or PAYMENT_PENDING it carries `reconcileShard` and `reconcileAt`, the
+ * keys of the sparse ReconcileByDeadline index; every move to PAID or CANCELLED removes them.
+ * Timestamps are Date.toISOString() values, whose fixed format sorts chronologically, so DynamoDB
+ * string comparisons (`reconcileAt <= :now`) compare times.
+ * Orders created before milestone 3 have none of these fields until backfilled.
+ */
+export const OrderReconciliationFieldsSchema = z.strictObject({
+  /** createdAt + RESERVATION_TIMEOUT_MS. Fixed at creation. */
+  reservationExpiresAt: isoTimestamp().optional(),
+  reconcileShard: z.string().regex(/^R#\d+$/).optional(),
+  /** When the reconciler should next look at the order. */
+  reconcileAt: isoTimestamp().optional(),
+  /** Set when the worker claims the order for payment (INVENTORY_RESERVED -> PAYMENT_PENDING). */
+  paymentClaimedAt: isoTimestamp().optional(),
+});
+export type OrderReconciliationFields = z.infer<typeof OrderReconciliationFieldsSchema>;
+
+export const OrderRecordSchema = z.strictObject({
+  ...OrderSchema.shape,
+  ...OrderReconciliationFieldsSchema.shape,
+});
+export type OrderRecord = z.infer<typeof OrderRecordSchema>;
 
 /** Fields fixed when the order is created; later saga steps never change them. */
 export type OrderCreationFields = Pick<
@@ -171,11 +198,11 @@ export const IdempotencyRecordSchema = z.strictObject({
 export type IdempotencyRecord = z.infer<typeof IdempotencyRecordSchema>;
 
 /**
- * Event contract on order-events-queue. Milestone 2 emits only ORDER_CREATED; consumers must
- * leave unknown types for redrive rather than guess.
+ * Event contract. ORDER_CREATED goes to order-events-queue (the payment worker); ORDER_CANCELLED
+ * goes to order-lifecycle-events. Consumers must leave unknown types for redrive rather than guess.
  */
 export const ORDER_EVENT_SCHEMA_VERSION = 1;
-export const OrderEventTypeSchema = z.enum(['ORDER_CREATED']);
+export const OrderEventTypeSchema = z.enum(['ORDER_CREATED', 'ORDER_CANCELLED']);
 export type OrderEventType = z.infer<typeof OrderEventTypeSchema>;
 
 export const OrderCreatedPayloadSchema = z.strictObject({
@@ -188,16 +215,48 @@ export const OrderCreatedPayloadSchema = z.strictObject({
 });
 export type OrderCreatedPayload = z.infer<typeof OrderCreatedPayloadSchema>;
 
-/** The SQS message body. Delivery is at-least-once: the same eventId may arrive more than once. */
-export const OrderEventEnvelopeSchema = z.strictObject({
+/** Emitted in the same transaction that cancels an order and releases its stock. */
+export const OrderCancelledPayloadSchema = z.strictObject({
+  orderId: z.uuid(),
+  customerId: z.string().min(1),
+  cancelReason: z.string().min(1),
+  cancelledAt: z.iso.datetime(),
+  /** The units returned to `available`, one line per product. */
+  releasedItems: boundedArray(
+    z.strictObject({ productId: z.string().min(1), quantity: safePositiveInt('Quantity') }),
+    { min: 1, max: MAX_DISTINCT_PRODUCTS_PER_ORDER },
+  ),
+});
+export type OrderCancelledPayload = z.infer<typeof OrderCancelledPayloadSchema>;
+
+const envelopeFields = {
   eventId: z.uuid(),
-  eventType: OrderEventTypeSchema,
   orderId: z.uuid(),
   occurredAt: z.iso.datetime(),
   schemaVersion: z.literal(ORDER_EVENT_SCHEMA_VERSION),
+};
+const outboxFields = {
+  pendingShard: z.string().min(1).optional(),
+  publishedAt: z.iso.datetime().optional(),
+};
+const OrderCreatedEnvelopeSchema = z.strictObject({
+  ...envelopeFields,
+  eventType: z.literal('ORDER_CREATED'),
   payload: OrderCreatedPayloadSchema,
 });
+const OrderCancelledEnvelopeSchema = z.strictObject({
+  ...envelopeFields,
+  eventType: z.literal('ORDER_CANCELLED'),
+  payload: OrderCancelledPayloadSchema,
+});
+
+/** The SQS message body. Delivery is at-least-once: the same eventId may arrive more than once. */
+export const OrderEventEnvelopeSchema = z.discriminatedUnion('eventType', [
+  OrderCreatedEnvelopeSchema,
+  OrderCancelledEnvelopeSchema,
+]);
 export type OrderEventEnvelope = z.infer<typeof OrderEventEnvelopeSchema>;
+export type OrderCreatedEnvelope = z.infer<typeof OrderCreatedEnvelopeSchema>;
 
 /**
  * Outbox record (Outbox table, partition key eventId). While unpublished it carries
@@ -205,9 +264,8 @@ export type OrderEventEnvelope = z.infer<typeof OrderEventEnvelopeSchema>;
  * The relay removes `pendingShard` (and sets publishedAt) after SQS confirms the send, which
  * drops the record out of the index.
  */
-export const OutboxRecordSchema = z.strictObject({
-  ...OrderEventEnvelopeSchema.shape,
-  pendingShard: z.string().min(1).optional(),
-  publishedAt: z.iso.datetime().optional(),
-});
+export const OutboxRecordSchema = z.discriminatedUnion('eventType', [
+  z.strictObject({ ...OrderCreatedEnvelopeSchema.shape, ...outboxFields }),
+  z.strictObject({ ...OrderCancelledEnvelopeSchema.shape, ...outboxFields }),
+]);
 export type OutboxRecord = z.infer<typeof OutboxRecordSchema>;
