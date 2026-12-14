@@ -21,3 +21,6 @@ yarn-error.log*
 # OS metadata
 .DS_Store
 Thumbs.db
+
+# Test reports (CI no-skip check)
+vitest-report.json

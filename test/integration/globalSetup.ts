@@ -1,5 +1,6 @@
 import type { TestProject } from 'vitest/node';
 import { loadConfig } from '../../src/config';
+import { decideIntegrationRun, parseRequireLocalstack } from './localstackGate';
 
 declare module 'vitest' {
   export interface ProvidedContext {
@@ -9,10 +10,12 @@ declare module 'vitest' {
 
 /**
  * Decides ONCE whether the integration suite runs. It is skipped only when nothing answers at the
- * LocalStack endpoint. If LocalStack answers, the suite runs, and any setup or test failure fails
- * the run. A skipped suite is not a pass for the no-oversell checks.
+ * LocalStack endpoint, and with REQUIRE_LOCALSTACK=1 even that is a failure (see localstackGate).
+ * If LocalStack answers, the suite runs, and any setup or test failure fails the run. A skipped
+ * suite is not a pass for the no-oversell checks.
  */
 export default async function setup(project: TestProject): Promise<void> {
+  const requireLocalstack = parseRequireLocalstack(process.env.REQUIRE_LOCALSTACK);
   const config = loadConfig();
   if (!config.isLocalStack || config.endpoint === undefined) {
     throw new Error(
@@ -27,18 +30,7 @@ export default async function setup(project: TestProject): Promise<void> {
   } catch {
     reachable = false;
   }
-  if (!reachable) {
-    console.warn(
-      [
-        '',
-        '================================================================================',
-        ` SKIPPING integration tests: LocalStack is unreachable at ${config.endpoint}.`,
-        ' Start it with `docker compose up -d` and re-run `npm test`.',
-        ' The no-oversell concurrency test has NOT run.',
-        '================================================================================',
-        '',
-      ].join('\n'),
-    );
-  }
-  project.provide('localstackReachable', reachable);
+  const gate = decideIntegrationRun({ endpoint: config.endpoint, reachable, requireLocalstack });
+  if (!gate.run) console.warn(gate.warning);
+  project.provide('localstackReachable', gate.run);
 }

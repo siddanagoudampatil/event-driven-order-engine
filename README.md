@@ -1,5 +1,7 @@
 # Event-Driven Order Engine
 
+[![CI](https://github.com/siddanagoudampatil/event-driven-order-engine/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/siddanagoudampatil/event-driven-order-engine/actions/workflows/ci.yml?query=branch%3Amain)
+
 An order backend in Node.js and TypeScript that **prevents overselling inventory under concurrent requests** and runs a **payment saga over SQS** with at-least-once delivery and idempotent processing. It runs locally against DynamoDB and SQS emulated by [LocalStack](https://localstack.cloud/).
 
 - **Order API:** each order is **one DynamoDB transaction**. It reserves stock with guarded updates, writes the order, writes an `ORDER_CREATED` event to a **transactional outbox** and, when the client sends an `Idempotency-Key`, claims that key. All of it commits, or none of it.
@@ -135,7 +137,7 @@ The same instance also passed the setup and manual checks again:
   - Payment idempotency across process restarts. `SimulatedPaymentGateway` remembers keys in memory, and the tests share one instance between the two attempts. In production this guarantee depends on the payment provider honouring idempotency keys.
   - Behaviour on real AWS.
 
-Integration tests create uniquely named tables and queues per test file and delete them afterwards, so they don't touch the resources `npm run seed` uses. If LocalStack is **unreachable**, the integration suite is skipped with a banner. If it is reachable and anything fails, the run fails.
+Integration tests create uniquely named tables and queues per test file and delete them afterwards, so they don't touch the resources `npm run seed` uses. If LocalStack is **unreachable**, the integration suite is skipped with a banner; with `REQUIRE_LOCALSTACK=1` (as in [CI](#continuous-integration)) that is a failure instead. If it is reachable and anything fails, the run fails.
 
 ---
 
@@ -329,6 +331,32 @@ Vitest 4 switches to a minimal reporter (summary and failures only) when it dete
 
 `npm run build` compiles `src/` to `dist/`, and `npm start` runs the built API. The relay and worker handle SIGINT/SIGTERM by finishing the in-flight batch (the worker also waits for its current long poll, at most `WORKER_WAIT_TIME_SECONDS`) and then exiting. This was checked by hand, not by an automated test. Logs are JSON (Pino); pipe them through `npx pino-pretty` to read them.
 
+### Continuous integration
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every pull request to `main` and every push to `main`.
+
+- **Node matrix:** Ubuntu with Node `20.19.0` (the lowest version `engines` allows) and `24.x`. Both versions always report results (`fail-fast: false`).
+- **Steps:** `npm ci`, `npm audit --audit-level=high` (a high or critical advisory fails the job), typecheck, build, then the full test suite.
+- **LocalStack integration tests:**
+  - LocalStack 4.4.0 runs in the job with `docker run`, under its own name and port (4577), with the same read-only init hook as `docker-compose.yml`.
+  - [`scripts/ci/wait-for-localstack.sh`](scripts/ci/wait-for-localstack.sh) waits, with a deadline, until the hook reports success, DynamoDB and SQS respond, and the five tables and two queues from `.env.example` exist.
+  - LocalStack's logs are printed on failure, and the container is always removed.
+  - No AWS account or secrets are used.
+- **No skipped tests:**
+  - `REQUIRE_LOCALSTACK=1` turns an unreachable LocalStack into a failure instead of a skip.
+  - [`scripts/ci/check-vitest-report.mjs`](scripts/ci/check-vitest-report.mjs) then reads Vitest's JSON report. It fails if any test was skipped, if any test file under `test/` is missing, or if an integration file ran no tests. It also prints a per-project summary to the job log and the run summary.
+
+  This needs a separate check because Vitest itself reports success when tests were skipped.
+
+To run the same checks locally, start an isolated LocalStack as below, then:
+
+```bash
+scripts/ci/wait-for-localstack.sh oe_fresh_localstack http://localhost:4588
+AWS_ENDPOINT=http://localhost:4588 REQUIRE_LOCALSTACK=1 \
+  npm test -- --reporter=default --reporter=json --outputFile.json=vitest-report.json
+node scripts/ci/check-vitest-report.mjs vitest-report.json
+```
+
 ### Isolated LocalStack (for verification)
 
 `docker compose up -d` always uses the container name `order_engine_localstack` and port 4566. To verify without touching that instance or its data, start a separate container with the same image, services and init hook on another port. These are the commands used for the [fresh-clone verification](#observed-results-localstack-440), run from the repository root:
@@ -424,8 +452,10 @@ src/
 ├── types/index.ts                # Zod schemas: orders, inventory, events, idempotency
 └── validation.ts                 # Caps on validation issues in HTTP responses and worker logs
 test/unit/                        # No external dependencies
-test/integration/                 # LocalStack: per-test-file tables and queues
+test/integration/                 # LocalStack: per-test-file tables and queues; REQUIRE_LOCALSTACK gate
 scripts/localstack-init.sh        # Idempotent tables, TTL, queues, DLQ redrive
+scripts/ci/                       # CI: LocalStack readiness, no-skip check of the Vitest report
+.github/workflows/ci.yml          # GitHub Actions: Node matrix, audit, LocalStack integration tests
 ```
 
 ---
