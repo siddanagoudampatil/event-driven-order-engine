@@ -28,6 +28,7 @@
     "seed": "tsx --conditions=source scripts/seed.ts",
     "relay": "tsx --conditions=source src/bin/relay.ts",
     "worker": "tsx --conditions=source src/bin/worker.ts",
+    "reconciler": "tsx --conditions=source src/bin/reconciler.ts",
     "typecheck": "tsc --noEmit",
     "check:imports": "tsx scripts/importGuard.ts",
     "test": "vitest run",
