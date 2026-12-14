@@ -430,13 +430,14 @@ Modules in another folder are imported through `package.json` [`imports`](https:
 Only tools that run TypeScript opt in to the `source` condition:
 - TypeScript: `customConditions`. This needs `module`/`moduleResolution` `node16`. The package has no `"type"`, so the output is still CommonJS.
 - tsx: the `dev`, `seed`, `relay` and `worker` scripts pass `--conditions=source`.
-- Vitest: the conditions are set in `vitest.config.mts`, for the test files and for `globalSetup`.
+- Vitest: `vitest.config.mts` sets [`ssr.resolve.conditions`](https://vite.dev/config/ssr-options#ssr-resolve-conditions) for the test files. Vitest loads `globalSetup` in a separate environment that no documented resolve option reaches. So `test/integration/globalSetup.ts` imports `../../src/config` with a relative path. That is the guard's one named exception.
 
 `npm start` and `node dist/...` use the default target, so the build runs with plain Node. Running a `.ts` file with tsx outside the npm scripts needs `--conditions=source` too.
 
 `npm run check:imports` ([`scripts/importGuard.ts`](scripts/importGuard.ts)) parses every file in `src/`, `test/` and `scripts/` with the TypeScript parser. It fails, listing each file, line and specifier, on:
-- any parent-relative module specifier, in imports, re-exports, `import()`, `require()` or `vi.mock()`;
-- `src/` importing `#test/*` or `#scripts/*`.
+- any parent-relative module specifier, in imports, re-exports, `import()`, `require()` or `vi.mock()`. The only exception is `../../src/config` in `test/integration/globalSetup.ts`;
+- `src/` importing `#test/*` or `#scripts/*`;
+- a `#` alias anywhere in the modules that exception imports.
 
 Comments and filesystem paths are ignored. A unit test runs the same check, so `npm test` and CI enforce it too.
 

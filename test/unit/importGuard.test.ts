@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { checkFile, findImportViolations, formatViolations } from '#scripts/importGuard';
+import { ALLOWED_PARENT_RELATIVE, checkFile, findImportViolations, formatViolations } from '#scripts/importGuard';
 
 describe('import path guard', () => {
   it('flags parent-relative specifiers in every import form, and test/script aliases in src only', () => {
@@ -36,6 +36,26 @@ describe('import path guard', () => {
     expect(formatViolations([{ file: 'src/x.ts', line: 3, specifier: '../y', rule: 'parent-relative' }])).toContain(
       "src/x.ts:3  '../y'",
     );
+  });
+
+  it('exempts only test/integration/globalSetup.ts importing ../../src/config', () => {
+    expect(ALLOWED_PARENT_RELATIVE).toEqual({ 'test/integration/globalSetup.ts': ['../../src/config'] });
+    const allowedImport = "import { loadConfig } from '../../src/config';";
+
+    // The exempt file and specifier pass.
+    expect(checkFile('test', 'test/integration/globalSetup.ts', allowedImport)).toEqual([]);
+
+    // The same specifier from any other file still fails.
+    for (const other of ['test/integration/harness.ts', 'test/unit/config.test.ts', 'test/integration/globalSetup.mts']) {
+      expect(checkFile('test', other, allowedImport)).toEqual([
+        { line: 1, specifier: '../../src/config', rule: 'parent-relative' },
+      ]);
+    }
+
+    // Any other parent-relative specifier in the exempt file still fails.
+    expect(checkFile('test', 'test/integration/globalSetup.ts', "import { x } from '../../src/types';")).toEqual([
+      { line: 1, specifier: '../../src/types', rule: 'parent-relative' },
+    ]);
   });
 
   it('src, test and scripts in this repository pass the guard', () => {

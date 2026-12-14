@@ -1,5 +1,8 @@
 import type { TestProject } from 'vitest/node' with { 'resolution-mode': 'import' };
-import { loadConfig } from '#src/config';
+// Relative on purpose: Vitest loads globalSetup outside the test environment, where the "source"
+// condition for #src/* does not apply. src/config.ts imports only node: builtins and zod. This is
+// the single exception allowed by scripts/importGuard.ts.
+import { loadConfig } from '../../src/config';
 import { decideIntegrationRun, parseRequireLocalstack } from './localstackGate';
 
 declare module 'vitest' {

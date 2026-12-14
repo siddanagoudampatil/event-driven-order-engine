@@ -1,19 +1,18 @@
 import { defineConfig } from 'vitest/config';
 
 /**
- * Resolve package.json "imports" (#src/*, #test/*, #scripts/*) to the TypeScript sources.
- * - ssr: test files. Vitest appends its own defaults (node, development|production).
- * - __vitest__: Vitest's internal environment that loads globalSetup files. Setting conditions there
- *   replaces its defaults, so Vite's server defaults (module, node, development|production) are
- *   repeated here. vite is not a direct dependency, so they are not imported from it.
+ * Test files resolve package.json "imports" (#src/*, #test/*, #scripts/*) to the TypeScript sources
+ * through the "source" condition (https://vite.dev/config/ssr-options#ssr-resolve-conditions).
+ * Vitest appends its own default conditions. Inline projects do not inherit this from the root
+ * config, so each project sets it.
+ *
+ * globalSetup files are loaded outside this environment, and no documented resolve option reaches
+ * them, so test/integration/globalSetup.ts imports src/ with a relative path instead (the single
+ * exception in scripts/importGuard.ts).
  */
-const sourceConditions = {
-  ssr: { resolve: { conditions: ['source'] } },
-  environments: { __vitest__: { resolve: { conditions: ['source', 'module', 'node', 'development|production'] } } },
-};
+const sourceConditions = { ssr: { resolve: { conditions: ['source'] } } };
 
 export default defineConfig({
-  ...sourceConditions,
   test: {
     // Integration files each create their own tables; running files one at a time keeps the
     // concurrency test from competing with other suites for LocalStack. Unit tests are fast.

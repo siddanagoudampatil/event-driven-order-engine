@@ -3,6 +3,7 @@
  * - no parent-relative module specifiers ('../x'): modules in other folders are imported through
  *   package.json "imports" aliases (#src/*, #test/*, #scripts/*); same-folder './x' is fine;
  * - production code (src/) must not import the source-only #test/* or #scripts/* aliases.
+ * One parent-relative import is allowed, by exact file and specifier: see ALLOWED_PARENT_RELATIVE.
  * Uses the TypeScript parser, so comments, strings and filesystem paths are never mistaken for
  * imports.
  *
@@ -13,8 +14,8 @@
  *
  * Run: npm run check:imports
  */
-import { readdirSync, readFileSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { dirname, join, relative } from 'node:path';
 import ts from 'typescript';
 
 export const CHECKED_DIRS = ['src', 'test', 'scripts'] as const;
@@ -34,8 +35,20 @@ export interface Violation {
   readonly file: string;
   readonly line: number;
   readonly specifier: string;
-  readonly rule: 'parent-relative' | 'src-imports-test-or-scripts';
+  readonly rule: 'parent-relative' | 'src-imports-test-or-scripts' | 'exempt-import-chain-uses-alias';
 }
+
+/**
+ * The only allowed parent-relative imports, by exact file (relative to the repository root) and
+ * exact specifier. Vitest loads globalSetup files in its own module environment. None of Vite's
+ * documented resolve options (resolve.conditions, ssr.resolve.conditions,
+ * ssr.resolve.externalConditions) reach it, so '#src/*' would resolve to dist/ there, or fail
+ * without a build. The target and everything it imports relatively must not use '#' aliases, which
+ * findImportViolations also checks.
+ */
+export const ALLOWED_PARENT_RELATIVE: Readonly<Record<string, readonly string[]>> = {
+  'test/integration/globalSetup.ts': ['../../src/config'],
+};
 
 export const isParentRelative = (specifier: string): boolean => specifier === '..' || specifier.startsWith('../');
 const isSourceOnlyAlias = (specifier: string): boolean => /^#(?:test|scripts)(?:\/|$)/.test(specifier);
@@ -75,33 +88,72 @@ function listFiles(dir: string): string[] {
     .sort();
 }
 
-/** Violations in one file; `dir` is the checked top-level directory it belongs to. */
+/**
+ * Violations in one file. `file` is the path relative to the repository root (with '/'), and `dir`
+ * is the checked top-level directory it belongs to.
+ */
 export function checkFile(dir: string, file: string, text: string): Omit<Violation, 'file'>[] {
   const found: Omit<Violation, 'file'>[] = [];
+  const allowed = ALLOWED_PARENT_RELATIVE[file] ?? [];
   for (const { specifier, line } of moduleSpecifiers(file, text)) {
-    if (isParentRelative(specifier)) found.push({ line, specifier, rule: 'parent-relative' });
+    if (isParentRelative(specifier)) {
+      if (!allowed.includes(specifier)) found.push({ line, specifier, rule: 'parent-relative' });
+    }
     else if (dir === 'src' && isSourceOnlyAlias(specifier)) found.push({ line, specifier, rule: 'src-imports-test-or-scripts' });
   }
   return found;
 }
 
-/** All violations under the checked directories of `root`. */
-export function findImportViolations(root: string): Violation[] {
+/** Resolves a relative specifier to an existing .ts file (or directory index), or undefined. */
+function resolveRelative(fromFile: string, specifier: string): string | undefined {
+  const base = join(dirname(fromFile), specifier);
+  return [`${base}.ts`, join(base, 'index.ts')].find((candidate) => existsSync(candidate));
+}
+
+/**
+ * An allowed parent-relative import is only safe while its target, and every module that target
+ * imports relatively, uses no '#' alias. Walks that chain and reports any alias it finds.
+ */
+function checkExemptChains(root: string): Violation[] {
   const violations: Violation[] = [];
-  for (const dir of CHECKED_DIRS) {
-    for (const file of listFiles(join(root, dir))) {
-      for (const v of checkFile(dir, file, readFileSync(file, 'utf8'))) {
-        violations.push({ file: relative(root, file).split('\\').join('/'), ...v });
+  for (const [file, specifiers] of Object.entries(ALLOWED_PARENT_RELATIVE)) {
+    const pending = specifiers.map((s) => resolveRelative(join(root, file), s));
+    const seen = new Set<string>();
+    while (pending.length > 0) {
+      const target = pending.pop();
+      if (target === undefined || seen.has(target)) continue;
+      seen.add(target);
+      for (const { specifier, line } of moduleSpecifiers(target, readFileSync(target, 'utf8'))) {
+        if (specifier.startsWith('#')) {
+          violations.push({ file: toRepoPath(root, target), line, specifier, rule: 'exempt-import-chain-uses-alias' });
+        } else if (specifier.startsWith('.')) {
+          pending.push(resolveRelative(target, specifier));
+        }
       }
     }
   }
   return violations;
 }
 
+const toRepoPath = (root: string, file: string): string => relative(root, file).split('\\').join('/');
+
+/** All violations under the checked directories of `root`. */
+export function findImportViolations(root: string): Violation[] {
+  const violations: Violation[] = [];
+  for (const dir of CHECKED_DIRS) {
+    for (const file of listFiles(join(root, dir))) {
+      const repoPath = toRepoPath(root, file);
+      for (const v of checkFile(dir, repoPath, readFileSync(file, 'utf8'))) violations.push({ file: repoPath, ...v });
+    }
+  }
+  return [...violations, ...checkExemptChains(root)];
+}
+
 export function formatViolations(violations: readonly Violation[]): string {
   const why: Record<Violation['rule'], string> = {
     'parent-relative': "parent-relative; use #src/*, #test/* or #scripts/*",
     'src-imports-test-or-scripts': 'src/ must not import test or script code',
+    'exempt-import-chain-uses-alias': 'imported by an allowed relative import, so it must not use # aliases',
   };
   return [
     `${violations.length} import path violation(s) (see README, "Import paths"):`,
