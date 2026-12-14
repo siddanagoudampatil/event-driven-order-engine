@@ -23,6 +23,17 @@ describe('config', () => {
     expect(buildDynamoClientConfig(c).credentials).toEqual({ accessKeyId: 'test', secretAccessKey: 'test' });
   });
 
+  it('DYNAMODB_CONNECTION_TIMEOUT_MS defaults to 10 s, is configurable, and reaches the client config', () => {
+    const defaults = parseConfig({});
+    expect(defaults.dynamoConnectionTimeoutMs).toBe(10_000);
+    expect(buildDynamoClientConfig(defaults).requestHandler).toMatchObject({ connectionTimeout: 10_000, requestTimeout: 10_000 });
+    const custom = parseConfig({ DYNAMODB_CONNECTION_TIMEOUT_MS: '30000' });
+    expect(custom.dynamoConnectionTimeoutMs).toBe(30_000);
+    expect(buildDynamoClientConfig(custom).requestHandler).toMatchObject({ connectionTimeout: 30_000 });
+    expect(parseConfig({ DYNAMODB_CONNECTION_TIMEOUT_MS: '' }).dynamoConnectionTimeoutMs).toBe(10_000);
+    expect(() => parseConfig({ DYNAMODB_CONNECTION_TIMEOUT_MS: '50' })).toThrow(/DYNAMODB_CONNECTION_TIMEOUT_MS/);
+  });
+
   it('rejects a worker long poll that would not fit inside the SQS request timeout', () => {
     expect(() => parseConfig({ WORKER_WAIT_TIME_SECONDS: '20', SQS_REQUEST_TIMEOUT_MS: '20000' })).toThrow(
       /WORKER_WAIT_TIME_SECONDS/,

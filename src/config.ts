@@ -62,6 +62,8 @@ const EnvSchema = z.object({
   PAYMENT_DECLINE_ABOVE_CENTS: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(100_000),
   PORT: z.coerce.number().int().min(0).max(65535).default(3000),
   DYNAMODB_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(100).max(120_000).default(10_000),
+  /** Includes time queued for one of the client's 50 sockets, not only the TCP connect (see clients.ts). */
+  DYNAMODB_CONNECTION_TIMEOUT_MS: z.coerce.number().int().min(100).max(120_000).default(10_000),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
 });
 
@@ -88,6 +90,8 @@ export interface AppConfig {
   readonly port: number;
   /** Per-attempt socket timeout for DynamoDB calls. A timed-out write is treated as ambiguous. */
   readonly dynamoRequestTimeoutMs: number;
+  /** Time allowed to obtain a connected socket, including the wait for a free pooled socket. */
+  readonly dynamoConnectionTimeoutMs: number;
   readonly logLevel: z.infer<typeof EnvSchema>['LOG_LEVEL'];
 }
 
@@ -122,6 +126,7 @@ export function parseConfig(env: NodeJS.ProcessEnv): AppConfig {
     AWS_REGION: env['AWS_REGION'] || undefined,
     PORT: env['PORT'] || undefined,
     DYNAMODB_REQUEST_TIMEOUT_MS: env['DYNAMODB_REQUEST_TIMEOUT_MS'] || undefined,
+    DYNAMODB_CONNECTION_TIMEOUT_MS: env['DYNAMODB_CONNECTION_TIMEOUT_MS'] || undefined,
   });
 
   // A long poll that outlives the HTTP request timeout would be reported as a failure.
@@ -174,6 +179,7 @@ export function parseConfig(env: NodeJS.ProcessEnv): AppConfig {
     },
     port: parsed.PORT,
     dynamoRequestTimeoutMs: parsed.DYNAMODB_REQUEST_TIMEOUT_MS,
+    dynamoConnectionTimeoutMs: parsed.DYNAMODB_CONNECTION_TIMEOUT_MS,
     logLevel: parsed.LOG_LEVEL,
   };
 }
