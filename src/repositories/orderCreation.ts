@@ -37,6 +37,11 @@ export interface OrderCreationAttempt {
   /** A key may be claimed only if absent or `expiresAtEpochSeconds <= cutoff` (logically expired). */
   readonly claimCutoffEpochSeconds: number;
   readonly clientRequestToken: string;
+  /**
+   * Reconciliation keys stored with the order (never part of the API view). The order enters the
+   * ReconcileByDeadline index at its reservation deadline. Always set by OrderService.
+   */
+  readonly reconciliation?: { readonly reservationExpiresAt: string; readonly reconcileShard: string };
 }
 
 export type CreationAction =
@@ -48,7 +53,8 @@ export type CreationAction =
 /**
  * One TransactWriteItems for the whole order:
  *   [0..n-1] guarded reserve per distinct product   (available >= :q)
- *   [n]      Put order, status INVENTORY_RESERVED   (attribute_not_exists(orderId))
+ *   [n]      Put order, status INVENTORY_RESERVED   (attribute_not_exists(orderId)),
+ *            with reservationExpiresAt and the ReconcileByDeadline keys
  *   [n+1]    Put outbox ORDER_CREATED (pending)     (attribute_not_exists(eventId))
  *   [n+2]    Put idempotency record, if keyed       (absent OR logically expired)
  * All or nothing: no partial order, reservation or event can ever commit.
@@ -69,10 +75,14 @@ export function buildOrderCreationTransaction(
     items.push(inventoryUpdateAction(tables.inventory, 'reserve', line, now));
   }
   actions.push({ kind: 'order' });
+  const rec = attempt.reconciliation;
   items.push({
     Put: {
       TableName: tables.orders,
-      Item: attempt.order,
+      Item:
+        rec === undefined
+          ? attempt.order
+          : { ...attempt.order, ...rec, reconcileAt: rec.reservationExpiresAt },
       ConditionExpression: 'attribute_not_exists(orderId)',
     },
   });

@@ -82,6 +82,36 @@ create_outbox_table_if_missing() {
   fi
 }
 
+# Sparse GSI on Orders: only live orders (INVENTORY_RESERVED, PAYMENT_PENDING) carry reconcileShard and
+# reconcileAt. Added with UpdateTable when missing, so an Orders table created before milestone 3 is
+# upgraded in place (DynamoDB backfills the index from existing items); a second run changes nothing.
+ensure_orders_reconcile_index() {
+  local table_name="Orders"
+  local index_name="ReconcileByDeadline"
+  local present
+  present=$($AWS_CMD dynamodb describe-table --table-name "$table_name" \
+    --query "length(Table.GlobalSecondaryIndexes[?IndexName=='${index_name}'] || \`[]\`)" --output text)
+  if [ "$present" != "0" ]; then
+    echo "GSI '${index_name}' on '${table_name}' already exists. Skipping."
+  else
+    echo "Adding GSI ${index_name} to ${table_name}..."
+    $AWS_CMD dynamodb update-table --table-name "$table_name" \
+      --attribute-definitions AttributeName=reconcileShard,AttributeType=S AttributeName=reconcileAt,AttributeType=S \
+      --global-secondary-index-updates \
+        '[{"Create":{"IndexName":"ReconcileByDeadline","KeySchema":[{"AttributeName":"reconcileShard","KeyType":"HASH"},{"AttributeName":"reconcileAt","KeyType":"RANGE"}],"Projection":{"ProjectionType":"KEYS_ONLY"}}}]' \
+      >/dev/null
+  fi
+  local status=""
+  for _ in $(seq 1 60); do
+    status=$($AWS_CMD dynamodb describe-table --table-name "$table_name" \
+      --query "Table.GlobalSecondaryIndexes[?IndexName=='${index_name}'].IndexStatus | [0]" --output text)
+    [ "$status" = "ACTIVE" ] && break
+    sleep 1
+  done
+  [ "$status" = "ACTIVE" ] || { echo "GSI ${index_name} is ${status}, not ACTIVE" >&2; exit 1; }
+  echo "GSI ${index_name} on ${table_name} is ACTIVE."
+}
+
 enable_ttl_if_disabled() {
   local table_name="$1"
   local attr="$2"
@@ -98,7 +128,10 @@ enable_ttl_if_disabled() {
 }
 
 configure_event_queues
+# ORDER_CANCELLED events. No consumer yet; the payment worker never reads this queue.
+create_queue_if_missing "order-lifecycle-events"
 create_table_if_missing "Orders" "orderId"
+ensure_orders_reconcile_index
 create_table_if_missing "Inventory" "productId"
 create_outbox_table_if_missing
 create_table_if_missing "IdempotencyKeys" "keyHash"
@@ -106,6 +139,8 @@ create_table_if_missing "IdempotencyKeys" "keyHash"
 enable_ttl_if_disabled "IdempotencyKeys" "expiresAtEpochSeconds"
 # One item per consumed event: the worker's idempotency record (attribute_not_exists(eventId)).
 create_table_if_missing "ProcessedEvents" "eventId"
+# The simulated payment provider's own record of attempts, shared by the worker and the reconciler.
+create_table_if_missing "PaymentAttempts" "idempotencyKey"
 
 echo "=== LocalStack Resource Verification ==="
 $AWS_CMD sqs list-queues || true

@@ -2,7 +2,8 @@
 # Waits, with a deadline, until an isolated LocalStack container is ready for the integration tests:
 #   1. the init hook (scripts/localstack-init.sh) finished with state SUCCESSFUL,
 #   2. DynamoDB and SQS report running/available,
-#   3. every table and queue named in .env.example exists (tables ACTIVE).
+#   3. every table and queue named in .env.example exists (tables ACTIVE), and the Orders
+#      ReconcileByDeadline index is ACTIVE.
 # Usage: scripts/ci/wait-for-localstack.sh <container-name> <endpoint>   (TIMEOUT_SECONDS, default 180)
 set -euo pipefail
 
@@ -18,9 +19,9 @@ fail() { echo "LocalStack not ready: $*" >&2; exit 1; }
 env_value() { grep -E "^$1=" "$repo_root/.env.example" | head -n1 | cut -d= -f2- | tr -d '[:space:]'; }
 tables=()
 while IFS= read -r t; do tables+=("$t"); done < <(grep -E '^[A-Z_]+_TABLE=' "$repo_root/.env.example" | cut -d= -f2- | tr -d ' \t\r')
-queues=("$(env_value ORDER_EVENTS_QUEUE)" "$(env_value ORDER_EVENTS_DLQ)")
-[ "${#tables[@]}" -eq 5 ] || fail "expected 5 *_TABLE entries in .env.example, found ${#tables[@]}"
-for q in "${queues[@]}"; do [ -n "$q" ] || fail "ORDER_EVENTS_QUEUE / ORDER_EVENTS_DLQ missing from .env.example"; done
+queues=("$(env_value ORDER_EVENTS_QUEUE)" "$(env_value ORDER_EVENTS_DLQ)" "$(env_value ORDER_LIFECYCLE_QUEUE)")
+[ "${#tables[@]}" -eq 6 ] || fail "expected 6 *_TABLE entries in .env.example, found ${#tables[@]}"
+for q in "${queues[@]}"; do [ -n "$q" ] || fail "ORDER_EVENTS_QUEUE / ORDER_EVENTS_DLQ / ORDER_LIFECYCLE_QUEUE missing from .env.example"; done
 echo "Expecting tables: ${tables[*]}; queues: ${queues[*]}"
 
 # 1. Init hook. LocalStack reports each ready.d script as RUNNING, SUCCESSFUL or ERROR.
@@ -48,7 +49,11 @@ for t in "${tables[@]}"; do
     || fail "table $t is missing"
   [ "$status" = "ACTIVE" ] || fail "table $t is $status"
 done
+orders_table="$(env_value ORDERS_TABLE)"
+index_status="$(aws_in dynamodb describe-table --table-name "$orders_table" \
+  --query "Table.GlobalSecondaryIndexes[?IndexName=='ReconcileByDeadline'].IndexStatus | [0]" --output text)"
+[ "$index_status" = "ACTIVE" ] || fail "index ReconcileByDeadline on $orders_table is $index_status"
 for q in "${queues[@]}"; do
   aws_in sqs get-queue-url --queue-name "$q" --query QueueUrl --output text >/dev/null || fail "queue $q is missing"
 done
-echo "LocalStack ready after ${SECONDS}s: ${#tables[@]} tables ACTIVE, ${#queues[@]} queues present"
+echo "LocalStack ready after ${SECONDS}s: ${#tables[@]} tables ACTIVE, ReconcileByDeadline ACTIVE, ${#queues[@]} queues present"

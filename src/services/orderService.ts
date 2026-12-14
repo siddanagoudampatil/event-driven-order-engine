@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { orderCreatedOutboxRecord } from '#src/domain/events';
+import { orderCreatedOutboxRecord, reconcileShardFor } from '#src/domain/events';
 import { aggregateLines, assertWithinTransactionLimit, priceLines } from '#src/domain/orderMath';
 import {
   AmbiguousWriteError,
@@ -22,6 +22,7 @@ import {
 } from '#src/repositories/idempotency';
 import { isConnectionNotEstablished } from '#src/repositories/dynamoErrors';
 import type { InventoryRepository } from '#src/repositories/inventory';
+import { DEFAULT_RECONCILE_SHARDS, DEFAULT_RESERVATION_TIMEOUT_MS } from '#src/config';
 import type { OrderCreationAttempt, OrderCreationWriter } from '#src/repositories/orderCreation';
 import type { OrdersRepository } from '#src/repositories/orders';
 import type { CreateOrderInput, IdempotencyRecord, Order, OrderCreationFields } from '#src/types';
@@ -33,6 +34,10 @@ export interface OrderServiceDeps {
   readonly writer: OrderCreationWriter;
   readonly outboxPendingShards: number;
   readonly idempotencyTtlSeconds: number;
+  /** createdAt + this = the reservation deadline. Defaults to the config default (15 min). */
+  readonly reservationTimeoutMs?: number;
+  /** Partitions of the ReconcileByDeadline index. Defaults to the config default. */
+  readonly reconcileShards?: number;
   readonly newId?: () => string;
   readonly now?: () => Date;
 }
@@ -142,6 +147,12 @@ export class OrderService {
       ...(idempotency !== undefined ? { idempotency } : {}),
       claimCutoffEpochSeconds: nowEpochSeconds,
       clientRequestToken: this.newId(),
+      reconciliation: {
+        reservationExpiresAt: new Date(
+          now.getTime() + (this.deps.reservationTimeoutMs ?? DEFAULT_RESERVATION_TIMEOUT_MS),
+        ).toISOString(),
+        reconcileShard: reconcileShardFor(orderId, this.deps.reconcileShards ?? DEFAULT_RECONCILE_SHARDS),
+      },
     };
     const attemptLog = log.child({ orderId, eventId: attempt.event.eventId });
 
