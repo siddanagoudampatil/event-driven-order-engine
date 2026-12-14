@@ -70,6 +70,19 @@ export function readNumberAttribute(image: unknown, attr: string): number | unde
   return n !== undefined && Number.isSafeInteger(n) ? n : undefined;
 }
 
+/**
+ * True only for the AWS SDK's connection-establishment timeout (@smithy/node-http-handler): the
+ * request never got a connected socket, so it was never sent. Used for the pre-transaction price
+ * read only; write-failure classification (classifyWriteFailure) deliberately does not use it.
+ */
+export function isConnectionNotEstablished(err: unknown): boolean {
+  return (
+    errorName(err) === 'TimeoutError' &&
+    err instanceof Error &&
+    err.message.includes('did not establish a connection with the server')
+  );
+}
+
 export function hasItemImage(image: unknown): image is Record<string, unknown> {
   return typeof image === 'object' && image !== null && Object.keys(image).length > 0;
 }

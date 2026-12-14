@@ -134,6 +134,32 @@ describe('HTTP mapping', () => {
     expect(await res.json()).toEqual({ error: 'SERVICE_UNAVAILABLE', requestId: res.headers.get('x-request-id') });
   });
 
+  it('503 with Retry-After when the price lookup cannot get a DynamoDB connection; no transaction is attempted', async () => {
+    // The exact error @smithy/node-http-handler raises when no connected socket is obtained in time.
+    const connectionTimeout = Object.assign(
+      new Error(
+        '@smithy/node-http-handler - the request socket did not establish a connection with the server within the configured timeout of 10000 ms.',
+      ),
+      { name: 'TimeoutError' },
+    );
+    let transactionCalls = 0;
+    const base = await start({
+      inventory: {
+        getPrices: async () => {
+          throw connectionTimeout;
+        },
+      },
+      writer: { create: async () => void transactionCalls++ },
+    });
+    const res = await post(base, validBody);
+    expect(res.status).toBe(503);
+    expect(res.headers.get('retry-after')).toBe('1');
+    const text = await res.text();
+    expect(JSON.parse(text)).toEqual({ error: 'SERVICE_UNAVAILABLE', requestId: res.headers.get('x-request-id') });
+    expect(text).not.toMatch(/smithy|TimeoutError|establish a connection|at .*\.ts/);
+    expect(transactionCalls).toBe(0);
+  });
+
   it.each(['short', 'has space in it', 'x'.repeat(129), 'bad/slash-key'])(
     '400 INVALID_IDEMPOTENCY_KEY for %j',
     async (key) => {
