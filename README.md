@@ -132,10 +132,37 @@ The same instance also passed the setup and manual checks again:
   - retries on `TransactionConflict`, transaction-in-progress and throttling, and the `503` when the budget runs out. **Real DynamoDB transaction conflicts were not reproduced**: LocalStack 4.4.0 never produced one, even with 60 concurrent transactions on one item;
   - the worker's handling of an ambiguous saga write.
 - **Manual only:** SIGINT/SIGTERM graceful shutdown of the relay and worker.
+- **Load limit:** see [Connection timeout under load](#connection-timeout-under-load). On a severely CPU-starved LocalStack, the 500-request tests can still fail.
 - **Not tested:** the visibility heartbeat that extends a message's visibility during slow processing.
 - **Not verified:**
   - Payment idempotency across process restarts. `SimulatedPaymentGateway` remembers keys in memory, and the tests share one instance between the two attempts. In production this guarantee depends on the payment provider honouring idempotency keys.
   - Behaviour on real AWS.
+
+#### Connection timeout under load
+
+The DynamoDB clients keep the AWS SDK's default pool: keep-alive, 50 sockets per client. The SDK (`@smithy/node-http-handler`) starts its connection timer when a request is issued, before a socket is free. So in a 500-request burst, the time queued for a socket counts as "connecting".
+
+**What went wrong.** With the old fixed 3 s limit, one hosted CI run (Node 24.x, a 4.5 s burst) returned 32 × `500` from the price lookup.
+
+**What changed.**
+- The limit is now `DYNAMODB_CONNECTION_TIMEOUT_MS`, default 10 s.
+- When the price lookup still can't connect in time, the read was never sent and nothing was written. The API returns `503` with `Retry-After` instead of `500`.
+
+**Measured locally** (LocalStack 4.4.0 limited with `docker --cpus`, Node 24.24.0, both 500-request tests):
+
+| LocalStack CPU | Connection timeout | Burst | Result |
+|---|---|---|---|
+| unlimited | 10 s | 1.4–1.6 s | 2/2 runs: 100 × `201`, 400 × `409` |
+| 1 | 10 s | 2.3–2.9 s | 2/2 runs: 100 × `201`, 400 × `409` |
+| 0.5 | 3 s (old) | 10–14 s | failed: 321–400 × `500` |
+| 0.5 | 10 s | 15–17 s | failed: some requests got `503` (212 in the concurrency test, 120 and 272 in the saga test); no `500` |
+| 0.5 | 30 s | 14 s | 1 run (concurrency test only): 100 × `201`, 400 × `409` |
+
+**Limitation.** At 0.5 CPU the default 10 s is not enough, and the 500-request tests fail with `503`s. They still assert exactly 100 × `201` and 400 × `409`. Raising the pool to 500 sockets was worse: the throttled LocalStack dropped connections (`socket hang up`), which surfaces as ambiguous writes. CI uses the default 10 s; a hosted run with the old 3 s needed 4.5 s.
+
+**Not changed:**
+- `DYNAMODB_REQUEST_TIMEOUT_MS`. In this SDK version, `requestTimeout` only logs a warning unless `throwOnRequestTimeout` is set, so a hung call is not aborted. This is a known follow-up.
+- Write-failure classification and the handling of ambiguous outcomes.
 
 Integration tests create uniquely named tables and queues per test file and delete them afterwards, so they don't touch the resources `npm run seed` uses. If LocalStack is **unreachable**, the integration suite is skipped with a banner; with `REQUIRE_LOCALSTACK=1` (as in [CI](#continuous-integration)) that is a failure instead. If it is reachable and anything fails, the run fails.
 
@@ -405,6 +432,7 @@ All configuration goes through [`src/config.ts`](src/config.ts) (zod-validated).
 | `WORKER_WAIT_TIME_SECONDS`, `WORKER_VISIBILITY_TIMEOUT_SECONDS`, `WORKER_RETRY_DELAY_SECONDS`, `WORKER_MAX_PROCESSING_SECONDS` | `10`, `30`, `5`, `120` | The long poll + 5 s must fit within `SQS_REQUEST_TIMEOUT_MS` (`30000`) |
 | `PAYMENT_DECLINE_ABOVE_CENTS` | `100000` | Simulated gateway threshold |
 | `PORT`, `DYNAMODB_REQUEST_TIMEOUT_MS`, `LOG_LEVEL` | `3000`, `10000`, `info` | |
+| `DYNAMODB_CONNECTION_TIMEOUT_MS` | `10000` | Time to get a connected DynamoDB socket. The AWS SDK also counts the wait for a free socket in the client's 50-socket pool, so under a burst this mostly covers queueing. See [Connection timeout under load](#connection-timeout-under-load). |
 
 Dummy `test` credentials are used **only** when the endpoint host is `localhost`, `127.0.0.1`, `::1` or `localstack`.
 
@@ -414,7 +442,7 @@ Dummy `test` credentials are used **only** when the endpoint host is `localhost`
 
 | Request | Responses |
 |---|---|
-| `POST /orders` `{ customerId, items: [{ productId, quantity }] }`, optional `Idempotency-Key` header | `201` new order (with `Location`) · `200` idempotent replay · `400` `VALIDATION_ERROR`, `MALFORMED_JSON`, `TOO_MANY_ITEMS` (> 97 distinct products), `AMOUNT_OVERFLOW`, `INVALID_IDEMPOTENCY_KEY` · `404` `PRODUCT_NOT_FOUND` · `409` `{ "error": "INSUFFICIENT_STOCK", "productId" }` · `422` `IDEMPOTENCY_KEY_REUSED` · `503` contention, retryable, with `Retry-After` · `500` `{ "error": "INTERNAL_ERROR", "requestId" }` |
+| `POST /orders` `{ customerId, items: [{ productId, quantity }] }`, optional `Idempotency-Key` header | `201` new order (with `Location`) · `200` idempotent replay · `400` `VALIDATION_ERROR`, `MALFORMED_JSON`, `TOO_MANY_ITEMS` (> 97 distinct products), `AMOUNT_OVERFLOW`, `INVALID_IDEMPOTENCY_KEY` · `404` `PRODUCT_NOT_FOUND` · `409` `{ "error": "INSUFFICIENT_STOCK", "productId" }` · `422` `IDEMPOTENCY_KEY_REUSED` · `503` `SERVICE_UNAVAILABLE`, retryable, with `Retry-After` (transaction contention, or the price lookup could not connect to DynamoDB) · `500` `{ "error": "INTERNAL_ERROR", "requestId" }` |
 | `GET /orders/:id` | `200` order with its current status · `404` |
 
 **`400 VALIDATION_ERROR` body:** `{ "error": "VALIDATION_ERROR", "issues": [...] }`, with Zod 4 issue objects (`code`, `path`, `message`, plus code-specific fields).
