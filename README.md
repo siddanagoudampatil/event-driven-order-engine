@@ -349,6 +349,7 @@ Run the checks (LocalStack must be running for the integration tests):
 
 ```bash
 npm run typecheck
+npm run check:imports      # import path convention (see below)
 npm test                   # unit + integration
 npm run test:unit          # no LocalStack needed
 npm run test:integration
@@ -415,6 +416,29 @@ docker stop oe_fresh_localstack
 ```
 
 Every command above affects only `oe_fresh_localstack` on port 4588, as long as `AWS_ENDPOINT` is set in that shell. The `docker compose` commands elsewhere in this README act on `order_engine_localstack` instead.
+
+### Import paths
+
+Modules in another folder are imported through `package.json` [`imports`](https://nodejs.org/api/packages.html#subpath-imports) aliases, never with `../`. Same-folder imports keep `./`.
+
+| Alias | `source` condition | Default (plain `node`) |
+|---|---|---|
+| `#src/*` (and `#src/types`) | `src/*.ts` | `dist/*.js` |
+| `#test/*` | `test/*.ts` | none: test code only |
+| `#scripts/*` | `scripts/*.ts` | none: script code only |
+
+Only tools that run TypeScript opt in to the `source` condition:
+- TypeScript: `customConditions`. This needs `module`/`moduleResolution` `node16`. The package has no `"type"`, so the output is still CommonJS.
+- tsx: the `dev`, `seed`, `relay` and `worker` scripts pass `--conditions=source`.
+- Vitest: the conditions are set in `vitest.config.mts`, for the test files and for `globalSetup`.
+
+`npm start` and `node dist/...` use the default target, so the build runs with plain Node. Running a `.ts` file with tsx outside the npm scripts needs `--conditions=source` too.
+
+`npm run check:imports` ([`scripts/importGuard.ts`](scripts/importGuard.ts)) parses every file in `src/`, `test/` and `scripts/` with the TypeScript parser. It fails, listing each file, line and specifier, on:
+- any parent-relative module specifier, in imports, re-exports, `import()`, `require()` or `vi.mock()`;
+- `src/` importing `#test/*` or `#scripts/*`.
+
+Comments and filesystem paths are ignored. A unit test runs the same check, so `npm test` and CI enforce it too.
 
 ### Configuration
 
@@ -483,6 +507,7 @@ test/unit/                        # No external dependencies
 test/integration/                 # LocalStack: per-test-file tables and queues; REQUIRE_LOCALSTACK gate
 scripts/localstack-init.sh        # Idempotent tables, TTL, queues, DLQ redrive
 scripts/ci/                       # CI: LocalStack readiness, no-skip check of the Vitest report
+scripts/importGuard.ts            # npm run check:imports: no ../ imports, no test/script aliases in src
 .github/workflows/ci.yml          # GitHub Actions: Node matrix, audit, LocalStack integration tests
 ```
 

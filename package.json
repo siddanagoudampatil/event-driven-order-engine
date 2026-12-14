@@ -29,6 +29,7 @@
     "relay": "tsx --conditions=source src/bin/relay.ts",
     "worker": "tsx --conditions=source src/bin/worker.ts",
     "typecheck": "tsc --noEmit",
+    "check:imports": "tsx scripts/importGuard.ts",
     "test": "vitest run",
     "test:unit": "vitest run --project unit",
     "test:integration": "vitest run --project integration",
