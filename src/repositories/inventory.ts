@@ -1,6 +1,6 @@
 import { BatchGetCommand, GetCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
-import { InventoryLookupIncompleteError, MalformedInventoryError, ProductNotFoundError } from '../errors';
-import { InventorySchema, type Inventory } from '../types';
+import { InventoryLookupIncompleteError, MalformedInventoryError, ProductNotFoundError } from '#src/errors';
+import { InventorySchema, type Inventory } from '#src/types';
 
 /**
  * Inventory reads. Every inventory WRITE is a guarded update inside a transaction: reservations

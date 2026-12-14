@@ -1,9 +1,9 @@
 import { SendMessageBatchCommand, type SQSClient } from '@aws-sdk/client-sqs';
 import { QueryCommand, UpdateCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
-import { allPendingShards, toEnvelope } from '../domain/events';
-import type { Logger } from '../logger';
-import { errorName } from '../repositories/dynamoErrors';
-import { OutboxRecordSchema, type OutboxRecord } from '../types';
+import { allPendingShards, toEnvelope } from '#src/domain/events';
+import type { Logger } from '#src/logger';
+import { errorName } from '#src/repositories/dynamoErrors';
+import { OutboxRecordSchema, type OutboxRecord } from '#src/types';
 
 export const PENDING_INDEX = 'PendingByShard';
 export const SQS_BATCH_LIMIT = 10;

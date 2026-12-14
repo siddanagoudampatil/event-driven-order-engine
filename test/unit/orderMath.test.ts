@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { aggregateLines, assertWithinTransactionLimit, priceLines } from '../../src/domain/orderMath';
-import { AmountOverflowError, TooManyItemsError } from '../../src/errors';
+import { aggregateLines, assertWithinTransactionLimit, priceLines } from '#src/domain/orderMath';
+import { AmountOverflowError, TooManyItemsError } from '#src/errors';
 
 describe('aggregateLines', () => {
   it('merges duplicate productIds and preserves first-seen order', () => {

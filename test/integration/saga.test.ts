@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, inject, it } from 'vitest';
-import { toEnvelope } from '../../src/domain/events';
-import { SimulatedPaymentGateway, type ChargeRequest, type PaymentGateway } from '../../src/payments/paymentGateway';
-import type { SagaRepository } from '../../src/repositories/saga';
-import { InventoryContentionError } from '../../src/errors';
-import { OutboxRecordSchema } from '../../src/types';
+import { toEnvelope } from '#src/domain/events';
+import { SimulatedPaymentGateway, type ChargeRequest, type PaymentGateway } from '#src/payments/paymentGateway';
+import type { SagaRepository } from '#src/repositories/saga';
+import { InventoryContentionError } from '#src/errors';
+import { OutboxRecordSchema } from '#src/types';
 import { Harness, postOrder } from './harness';
 
 const pid = (name: string) => `${name}-${randomUUID().slice(0, 8)}`;

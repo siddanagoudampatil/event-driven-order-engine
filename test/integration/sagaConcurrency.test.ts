@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
-import { toEnvelope } from '../../src/domain/events';
-import { SimulatedPaymentGateway } from '../../src/payments/paymentGateway';
-import { OutboxRecordSchema } from '../../src/types';
+import { toEnvelope } from '#src/domain/events';
+import { SimulatedPaymentGateway } from '#src/payments/paymentGateway';
+import { OutboxRecordSchema } from '#src/types';
 import { burstPostOrders, Harness } from './harness';
 
 /**

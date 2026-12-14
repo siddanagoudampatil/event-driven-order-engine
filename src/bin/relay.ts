@@ -1,7 +1,7 @@
-import { createDynamoClients, createSqsClient, resolveQueueUrl } from '../aws/clients';
-import { loadConfig } from '../config';
-import { createLogger } from '../logger';
-import { OutboxRelay, SqsMessageSender } from '../relay/outboxRelay';
+import { createDynamoClients, createSqsClient, resolveQueueUrl } from '#src/aws/clients';
+import { loadConfig } from '#src/config';
+import { createLogger } from '#src/logger';
+import { OutboxRelay, SqsMessageSender } from '#src/relay/outboxRelay';
 
 /** `npm run relay`: publishes pending outbox events to the order-events queue until signalled. */
 async function main(): Promise<void> {

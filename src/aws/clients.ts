@@ -1,7 +1,7 @@
 import { DynamoDBClient, type DynamoDBClientConfig } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { GetQueueUrlCommand, SQSClient } from '@aws-sdk/client-sqs';
-import type { AppConfig } from '../config';
+import type { AppConfig } from '#src/config';
 
 /**
  * Two Document Clients share one configuration but differ in retry policy:

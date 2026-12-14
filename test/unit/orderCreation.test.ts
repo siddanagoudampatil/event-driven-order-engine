@@ -1,7 +1,7 @@
 import { TransactionCanceledException, type CancellationReason } from '@aws-sdk/client-dynamodb';
 import { TransactWriteCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { describe, expect, it } from 'vitest';
-import { orderCreatedOutboxRecord } from '../../src/domain/events';
+import { orderCreatedOutboxRecord } from '#src/domain/events';
 import {
   AmbiguousWriteError,
   IdempotencyKeyConflictError,
@@ -12,14 +12,14 @@ import {
   ProductNotFoundError,
   TooManyItemsError,
   WriteRejectedError,
-} from '../../src/errors';
+} from '#src/errors';
 import {
   buildOrderCreationTransaction,
   DynamoOrderCreationWriter,
   type OrderCreationAttempt,
-} from '../../src/repositories/orderCreation';
-import { backoffDelayMs, classifyCancellation } from '../../src/repositories/transactions';
-import { MAX_DISTINCT_PRODUCTS_PER_ORDER, type Order } from '../../src/types';
+} from '#src/repositories/orderCreation';
+import { backoffDelayMs, classifyCancellation } from '#src/repositories/transactions';
+import { MAX_DISTINCT_PRODUCTS_PER_ORDER, type Order } from '#src/types';
 
 const NOW = '2026-01-01T00:00:00.000Z';
 const TABLES = { inventory: 'Inventory', orders: 'Orders', outbox: 'Outbox', idempotency: 'IdempotencyKeys' };

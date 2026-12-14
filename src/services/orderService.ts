@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { orderCreatedOutboxRecord } from '../domain/events';
-import { aggregateLines, assertWithinTransactionLimit, priceLines } from '../domain/orderMath';
+import { orderCreatedOutboxRecord } from '#src/domain/events';
+import { aggregateLines, assertWithinTransactionLimit, priceLines } from '#src/domain/orderMath';
 import {
   AmbiguousWriteError,
   DomainError,
@@ -12,19 +12,19 @@ import {
   InventoryReadUnavailableError,
   OrderAlreadyExistsError,
   OrderNotCreatedError,
-} from '../errors';
-import type { Logger } from '../logger';
+} from '#src/errors';
+import type { Logger } from '#src/logger';
 import {
   canonicalRequestHash,
   hashIdempotencyKey,
   isActive,
   type IdempotencyRepository,
-} from '../repositories/idempotency';
-import { isConnectionNotEstablished } from '../repositories/dynamoErrors';
-import type { InventoryRepository } from '../repositories/inventory';
-import type { OrderCreationAttempt, OrderCreationWriter } from '../repositories/orderCreation';
-import type { OrdersRepository } from '../repositories/orders';
-import type { CreateOrderInput, IdempotencyRecord, Order, OrderCreationFields } from '../types';
+} from '#src/repositories/idempotency';
+import { isConnectionNotEstablished } from '#src/repositories/dynamoErrors';
+import type { InventoryRepository } from '#src/repositories/inventory';
+import type { OrderCreationAttempt, OrderCreationWriter } from '#src/repositories/orderCreation';
+import type { OrdersRepository } from '#src/repositories/orders';
+import type { CreateOrderInput, IdempotencyRecord, Order, OrderCreationFields } from '#src/types';
 
 export interface OrderServiceDeps {
   readonly inventory: InventoryRepository;

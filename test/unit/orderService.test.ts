@@ -8,12 +8,12 @@ import {
   OrderAlreadyExistsError,
   OrderNotCreatedError,
   WriteRejectedError,
-} from '../../src/errors';
-import { createLogger } from '../../src/logger';
-import { canonicalRequestHash, hashIdempotencyKey } from '../../src/repositories/idempotency';
-import type { OrderCreationAttempt } from '../../src/repositories/orderCreation';
-import { OrderService } from '../../src/services/orderService';
-import type { IdempotencyRecord, Order } from '../../src/types';
+} from '#src/errors';
+import { createLogger } from '#src/logger';
+import { canonicalRequestHash, hashIdempotencyKey } from '#src/repositories/idempotency';
+import type { OrderCreationAttempt } from '#src/repositories/orderCreation';
+import { OrderService } from '#src/services/orderService';
+import type { IdempotencyRecord, Order } from '#src/types';
 
 // Milestone 2: order creation is one transaction, so the milestone 1 compensation tests
 // ("release the reservation once after a definite order-write failure") no longer apply: a failed

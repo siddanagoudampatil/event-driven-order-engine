@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
-import { hashIdempotencyKey } from '../../src/repositories/idempotency';
+import { hashIdempotencyKey } from '#src/repositories/idempotency';
 import { burstPostOrders, Harness, postOrder } from './harness';
 
 const pid = (name: string) => `${name}-${randomUUID().slice(0, 8)}`;

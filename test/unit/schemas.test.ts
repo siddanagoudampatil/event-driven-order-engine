@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { aggregateLines } from '../../src/domain/orderMath';
+import { aggregateLines } from '#src/domain/orderMath';
 import {
   CreateOrderInputSchema,
   InventorySchema,
@@ -7,7 +7,7 @@ import {
   MAX_LINE_ITEMS_PER_REQUEST,
   OrderEventEnvelopeSchema,
   OrderSchema,
-} from '../../src/types';
+} from '#src/types';
 
 const valid = { customerId: 'cust-1', items: [{ productId: 'FLASH-001', quantity: 1 }] };
 

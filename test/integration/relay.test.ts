@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, inject, it } from 'vitest';
-import { SimulatedPaymentGateway } from '../../src/payments/paymentGateway';
-import { SqsMessageSender, type BatchEntry, type MessageSender } from '../../src/relay/outboxRelay';
-import { OrderEventEnvelopeSchema } from '../../src/types';
+import { SimulatedPaymentGateway } from '#src/payments/paymentGateway';
+import { SqsMessageSender, type BatchEntry, type MessageSender } from '#src/relay/outboxRelay';
+import { OrderEventEnvelopeSchema } from '#src/types';
 import { Harness, postOrder } from './harness';
 
 const pid = (name: string) => `${name}-${randomUUID().slice(0, 8)}`;

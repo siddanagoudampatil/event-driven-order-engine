@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { GetCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
-import { aggregateLines } from '../domain/orderMath';
-import { IdempotencyRecordSchema, type CreateOrderInput, type IdempotencyRecord } from '../types';
+import { aggregateLines } from '#src/domain/orderMath';
+import { IdempotencyRecordSchema, type CreateOrderInput, type IdempotencyRecord } from '#src/types';
 
 /**
  * Idempotency-Key header format: 8-128 characters from [A-Za-z0-9._:-]. Fits UUIDs, ULIDs and

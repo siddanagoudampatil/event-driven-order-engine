@@ -2,14 +2,14 @@ import type { Message, SQSClient } from '@aws-sdk/client-sqs';
 import { ChangeMessageVisibilityCommand, DeleteMessageCommand } from '@aws-sdk/client-sqs';
 import { QueryCommand, UpdateCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { describe, expect, it, vi } from 'vitest';
-import { orderCreatedOutboxRecord, toEnvelope } from '../../src/domain/events';
-import { AmbiguousWriteError } from '../../src/errors';
-import { createLogger } from '../../src/logger';
-import { SimulatedPaymentGateway } from '../../src/payments/paymentGateway';
-import { OutboxRelay, type BatchEntry } from '../../src/relay/outboxRelay';
-import { EventAlreadyProcessedError, type ProcessedEvent, type SagaRepository } from '../../src/repositories/saga';
-import type { Order } from '../../src/types';
-import { parseMessageBody, PaymentWorker } from '../../src/worker/paymentWorker';
+import { orderCreatedOutboxRecord, toEnvelope } from '#src/domain/events';
+import { AmbiguousWriteError } from '#src/errors';
+import { createLogger } from '#src/logger';
+import { SimulatedPaymentGateway } from '#src/payments/paymentGateway';
+import { OutboxRelay, type BatchEntry } from '#src/relay/outboxRelay';
+import { EventAlreadyProcessedError, type ProcessedEvent, type SagaRepository } from '#src/repositories/saga';
+import type { Order } from '#src/types';
+import { parseMessageBody, PaymentWorker } from '#src/worker/paymentWorker';
 
 const log = createLogger('silent');
 const order = (i = 0, customerId = 'cust'): Order => ({

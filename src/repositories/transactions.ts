@@ -1,12 +1,12 @@
 import { TransactWriteCommand, type DynamoDBDocumentClient, type TransactWriteCommandInput } from '@aws-sdk/lib-dynamodb';
-import type { TxRetryPolicy } from '../config';
+import type { TxRetryPolicy } from '#src/config';
 import {
   AmbiguousWriteError,
   DomainError,
   InventoryContentionError,
   WriteRejectedError,
   type WriteOperation,
-} from '../errors';
+} from '#src/errors';
 import { classifyWriteFailure, errorName } from './dynamoErrors';
 
 /** One entry of TransactionCanceledException.CancellationReasons (Item is a raw AttributeValue map). */

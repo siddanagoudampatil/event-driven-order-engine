@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { SimulatedPaymentGateway, TransientPaymentError } from '../../src/payments/paymentGateway';
-import { buildSagaTransaction } from '../../src/repositories/saga';
-import type { Order } from '../../src/types';
+import { SimulatedPaymentGateway, TransientPaymentError } from '#src/payments/paymentGateway';
+import { buildSagaTransaction } from '#src/repositories/saga';
+import type { Order } from '#src/types';
 
 const TABLES = { inventory: 'Inventory', orders: 'Orders', processedEvents: 'ProcessedEvents' };
 const order = (lines: number): Order => ({
