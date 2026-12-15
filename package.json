@@ -36,6 +36,7 @@
     "test:unit": "vitest run --project unit",
     "test:integration": "vitest run --project integration",
     "coverage": "vitest run --coverage && tsx scripts/coverageSummary.ts",
+    "loadtest": "tsx --conditions=source scripts/loadtest.ts",
     "clean": "rm -rf dist"
   },
   "engines": {
