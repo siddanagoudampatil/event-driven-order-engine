@@ -29,7 +29,9 @@ describe.skipIf(!inject('localstackReachable'))('payment saga worker against Loc
   const processedFor = async (orderId: string) =>
     (await h.scanAll(h.processedEventsTable)).filter((r) => r['orderId'] === orderId);
   const envelopeFor = async (orderId: string) => {
-    const record = (await h.scanAll(h.tables.outbox)).find((r) => r['orderId'] === orderId);
+    const record = (await h.scanAll(h.tables.outbox)).find(
+      (r) => r['orderId'] === orderId && r['eventType'] === 'ORDER_CREATED',
+    );
     return JSON.stringify(toEnvelope(OutboxRecordSchema.parse(record)));
   };
 
