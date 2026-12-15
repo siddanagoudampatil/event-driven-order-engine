@@ -354,6 +354,7 @@ Logs for each event include `eventId`, `orderId` and `receiveCount`.
    - an `INVENTORY_RESERVED` order is indexed at its `reservationExpiresAt` (`createdAt + RESERVATION_TIMEOUT_MS`);
    - a `PAYMENT_PENDING` order is indexed at its claim time + `PAYMENT_PENDING_TIMEOUT_MS`;
    - terminal moves remove the keys.
+   Each pass reads one page per shard and the next pass resumes after it (the query's `LastEvaluatedKey`), whatever happened to the orders on that page. A page of orders that keep failing therefore can't hide newer due orders behind it. When a shard has no more due entries, the next pass starts from the oldest again, and that is when failed orders are retried.
 2. **Re-reads each candidate consistently.** The index is eventually consistent, so it only nominates candidates.
 3. **Acts with conditional writes:**
    - **Expired reservation:** `→ CANCELLED (RESERVATION_EXPIRED)`, conditioned on the status *and* the deadline, with the stock release and the `ORDER_CANCELLED` outbox event in the same transaction (at most 99 actions).
@@ -369,6 +370,7 @@ Logs for each event include `eventId`, `orderId` and `receiveCount`.
 
      A missing record or an expired timer alone never cancels an order. Only a definitive decline or a confirmed void does.
 4. **Logs one `reconcile tick` line per pass**, with counts: `candidates`, `expiredCancelled`, `paymentPaid`, `paymentCancelled`, `skippedNotDue`, `skippedRace`, `skippedInFlight`, `unresolved`, `errors` and `durationMs`.
+   - **Pacing:** it waits `RECONCILER_INTERVAL_MS` after every pass, including a full page, a pass where every order failed, and a pass that threw. A backlog drains at up to `RECONCILER_BATCH_SIZE` × `RECONCILE_SHARDS` orders per interval.
    - **Shutdown:** on SIGINT/SIGTERM it finishes the in-flight pass and exits.
    - **Several instances:** every write is conditional, so running more than one reconciler is safe. This isn't covered by a test.
 
@@ -384,6 +386,17 @@ Logs for each event include `eventId`, `orderId` and `receiveCount`.
 - It scans Orders once; that is acceptable for a migration, but the reconciler itself never scans.
 - Its updates are conditional, so it is safe to re-run.
 - Orders whose deadline has already passed become due immediately.
+
+**The shard count is fixed once orders exist.** Each live order keeps the `reconcileShard` it was written with, and the reconciler queries only `R#0` to `R#<RECONCILE_SHARDS - 1>`. Lowering the count strands orders in the shards it drops, where no pass finds them. The backfill doesn't help, because it only touches orders that have no shard yet. Choose `RECONCILE_SHARDS` before the first order is created and leave it.
+
+**Deploy order.** Upgrade the workers to Milestone 3 before you enable the reconciler.
+- **Why:** a Milestone 2 worker charges an `INVENTORY_RESERVED` order without claiming it first. A reconciler running next to it can cancel that order and release its stock while the charge is in flight. The worker's later `PAID` write then fails its condition, and the customer has been charged for a cancelled order.
+- **Order:**
+  1. Run the init hook, which adds the index, the `PaymentAttempts` table and the lifecycle queue.
+  2. Deploy the Milestone 3 relay, so `ORDER_CANCELLED` goes to `order-lifecycle-events`.
+  3. Deploy the Milestone 3 workers, and make sure no Milestone 2 worker is still consuming.
+  4. Run the backfill.
+  5. Start `npm run reconciler`.
 
 ---
 
@@ -552,7 +565,7 @@ All configuration goes through [`src/config.ts`](src/config.ts) (zod-validated).
 | `RESERVATION_TIMEOUT_MS` | `900000` (15 min) | An unclaimed reservation is cancelled after `createdAt +` this. 1 s to 7 days |
 | `PAYMENT_PENDING_TIMEOUT_MS` | `1800000` (30 min) | When the reconciler first asks the provider about a claimed order. Must exceed `WORKER_MAX_PROCESSING_SECONDS` and `PAYMENT_ATTEMPT_WINDOW_MS` |
 | `PAYMENT_ATTEMPT_WINDOW_MS` | `60000` | Simulated provider: an unfinished attempt older than this can never charge and may be voided. Also the recheck delay |
-| `RECONCILER_INTERVAL_MS`, `RECONCILER_BATCH_SIZE`, `RECONCILE_SHARDS` | `30000`, `25`, `4` | Changing the shard count needs the backfill re-run |
+| `RECONCILER_INTERVAL_MS`, `RECONCILER_BATCH_SIZE`, `RECONCILE_SHARDS` | `30000`, `25`, `4` | The wait after every pass, the page size per shard, and the shard count. The shard count is fixed once orders exist ([why](#reservation-timeouts-and-reconciliation)) |
 | `IDEMPOTENCY_TTL_HOURS` | `24` | Logical key lifetime |
 | `TX_MAX_ATTEMPTS`, `TX_BASE_DELAY_MS`, `TX_MAX_DELAY_MS` | `8`, `25`, `1000` | Transaction retry budget (full jitter) |
 | `OUTBOX_PENDING_SHARDS` | `4` | Partitions of the pending index |
