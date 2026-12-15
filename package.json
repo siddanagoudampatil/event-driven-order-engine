@@ -29,6 +29,7 @@
     "relay": "tsx --conditions=source src/bin/relay.ts",
     "worker": "tsx --conditions=source src/bin/worker.ts",
     "reconciler": "tsx --conditions=source src/bin/reconciler.ts",
+    "backfill:reservation-deadlines": "tsx --conditions=source scripts/backfillReservationDeadlines.ts",
     "typecheck": "tsc --noEmit",
     "check:imports": "tsx scripts/importGuard.ts",
     "test": "vitest run",
