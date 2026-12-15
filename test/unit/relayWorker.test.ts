@@ -139,6 +139,7 @@ describe('PaymentWorker.handle', () => {
       queueUrl: 'q',
       orders: { get: async () => o },
       saga: { getProcessed: async () => undefined, apply: async () => undefined, ...saga },
+      claims: { claim: async () => 'applied', cancelExpired: async () => 'conflict' },
       gateway,
       settings: { waitTimeSeconds: 0, maxMessages: 10, visibilityTimeoutSeconds: 30, retryDelaySeconds: 3, maxProcessingSeconds: 60 },
       log,

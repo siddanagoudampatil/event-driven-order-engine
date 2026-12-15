@@ -3,7 +3,13 @@ import { SimulatedPaymentGateway, TransientPaymentError } from '#src/payments/pa
 import { buildSagaTransaction } from '#src/repositories/saga';
 import type { Order } from '#src/types';
 
-const TABLES = { inventory: 'Inventory', orders: 'Orders', processedEvents: 'ProcessedEvents' };
+const TABLES = {
+  inventory: 'Inventory',
+  orders: 'Orders',
+  processedEvents: 'ProcessedEvents',
+  outbox: 'Outbox',
+  outboxPendingShards: 4,
+};
 const order = (lines: number): Order => ({
   orderId: '11111111-1111-4111-8111-111111111111',
   customerId: 'c',
@@ -33,14 +39,14 @@ describe('buildSagaTransaction', () => {
     });
     expect(tx.TransactItems?.[1]?.Update).toMatchObject({
       TableName: 'Orders',
-      ConditionExpression: '#s = :reserved',
-      ExpressionAttributeValues: { ':paid': 'PAID', ':reserved': 'INVENTORY_RESERVED', ':ref': 'sim_x' },
+      ConditionExpression: '#s = :pending',
+      ExpressionAttributeValues: { ':paid': 'PAID', ':pending': 'PAYMENT_PENDING', ':ref': 'sim_x' },
     });
   });
 
-  it('declined: ProcessedEvents Put + CANCELLED + one guarded release per line', () => {
+  it('declined: ProcessedEvents Put + CANCELLED + one guarded release per line + ORDER_CANCELLED', () => {
     const tx = buildSagaTransaction(TABLES, step(3, { outcome: 'CANCELLED', cancelReason: 'PAYMENT_DECLINED' }), 't');
-    expect(tx.TransactItems).toHaveLength(5);
+    expect(tx.TransactItems).toHaveLength(6);
     expect(tx.TransactItems?.[1]?.Update?.ExpressionAttributeValues).toMatchObject({
       ':cancelled': 'CANCELLED',
       ':reason': 'PAYMENT_DECLINED',
@@ -54,9 +60,9 @@ describe('buildSagaTransaction', () => {
     });
   });
 
-  it('a 97-line cancellation fits in 99 actions', () => {
+  it('a 97-line cancellation fits in exactly 100 actions', () => {
     const tx = buildSagaTransaction(TABLES, step(97, { outcome: 'CANCELLED', cancelReason: 'x' }), 't');
-    expect(tx.TransactItems).toHaveLength(99);
+    expect(tx.TransactItems).toHaveLength(100);
   });
 });
 

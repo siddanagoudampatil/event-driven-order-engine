@@ -36,6 +36,9 @@ export interface AppDeps {
   readonly writer: OrderCreationWriter;
   readonly outboxPendingShards: number;
   readonly idempotencyTtlSeconds: number;
+  /** Reservation deadline and index partitions for new orders (see OrderServiceDeps). */
+  readonly reservationTimeoutMs?: number;
+  readonly reconcileShards?: number;
   readonly logger: Logger;
   /** Test hooks: deterministic ids/clock. */
   readonly newId?: () => string;

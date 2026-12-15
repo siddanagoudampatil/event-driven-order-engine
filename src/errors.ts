@@ -4,7 +4,7 @@
  * the underlying cause is kept on `cause` for logging only.
  */
 
-export type WriteOperation = 'createOrder' | 'sagaPayment' | 'publishEvent';
+export type WriteOperation = 'createOrder' | 'sagaPayment' | 'publishEvent' | 'reconcileExpiry' | 'reconcilePayment';
 
 export abstract class DomainError extends Error {
   abstract readonly code: string;

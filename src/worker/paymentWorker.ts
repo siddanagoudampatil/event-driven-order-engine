@@ -14,6 +14,7 @@ import {
   TransientPaymentError,
   type PaymentGateway,
 } from '#src/payments/paymentGateway';
+import type { PaymentClaimRepository } from '#src/repositories/orderTransitions';
 import type { OrdersRepository } from '#src/repositories/orders';
 import {
   EventAlreadyProcessedError,
@@ -21,7 +22,7 @@ import {
   type SagaDecision,
   type SagaRepository,
 } from '#src/repositories/saga';
-import { OrderEventEnvelopeSchema, type OrderEventEnvelope } from '#src/types';
+import { OrderEventEnvelopeSchema, OrderEventTypeSchema, type Order, type OrderCreatedEnvelope, type OrderEventEnvelope } from '#src/types';
 import { describeIssues } from '#src/validation';
 
 /**
@@ -33,12 +34,14 @@ export type MessageOutcome =
   | 'paid' // ack: committed PAID
   | 'cancelled' // ack: committed CANCELLED + stock released
   | 'duplicate' // ack: eventId already in ProcessedEvents, no second effect
-  | 'stale' // ack: order no longer INVENTORY_RESERVED; nothing to do
+  | 'stale' // ack: order already PAID/CANCELLED (or otherwise finished); nothing to do, no charge
+  | 'expired' // ack: reservation deadline passed before the claim; cancelled + stock released
+  | 'ignored' // ack: ORDER_CANCELLED, not for this worker (it belongs on order-lifecycle-events)
   | 'retry' // keep: transient payment failure, made visible again after retryDelaySeconds
   | 'invalid' // keep: unparseable or unknown event type -> DLQ via redrive
   | 'failed'; // keep: unresolved error or unknown outcome -> redelivered
 
-const ACK: ReadonlySet<MessageOutcome> = new Set(['paid', 'cancelled', 'duplicate', 'stale']);
+const ACK: ReadonlySet<MessageOutcome> = new Set(['paid', 'cancelled', 'duplicate', 'stale', 'expired', 'ignored']);
 const LooseEnvelope = z.object({ eventId: z.unknown(), eventType: z.unknown(), orderId: z.unknown() }).partial();
 
 /** Max length of any value copied from an invalid message into a log line. */
@@ -70,7 +73,7 @@ export function parseMessageBody(body: string | undefined): ParsedMessage {
   const eventId = loose.success ? loggable(loose.data.eventId) : undefined;
   const orderId = loose.success ? loggable(loose.data.orderId) : undefined;
   const ids = { ...(eventId !== undefined ? { eventId } : {}), ...(orderId !== undefined ? { orderId } : {}) };
-  if (loose.success && loose.data.eventType !== 'ORDER_CREATED') {
+  if (loose.success && !OrderEventTypeSchema.safeParse(loose.data.eventType).success) {
     const type = loggable(loose.data.eventType);
     return { ok: false, reason: `unknown event type ${type !== undefined ? JSON.stringify(type) : '(not a short string)'}`, ...ids };
   }
@@ -82,6 +85,8 @@ export interface PaymentWorkerDeps {
   readonly queueUrl: string;
   readonly orders: OrdersRepository;
   readonly saga: SagaRepository;
+  /** INVENTORY_RESERVED -> PAYMENT_PENDING before charging, and expiry cancellation. */
+  readonly claims: PaymentClaimRepository;
   readonly gateway: PaymentGateway;
   readonly settings: WorkerSettings;
   readonly log: Logger;
@@ -89,8 +94,13 @@ export interface PaymentWorkerDeps {
 }
 
 /**
- * Payment step of the order saga. Consumes ORDER_CREATED, charges the customer with a stable
- * idempotency key, then records the outcome in one transaction (see src/repositories/saga.ts).
+ * Payment step of the order saga. Consumes ORDER_CREATED:
+ *   1. claims the order (INVENTORY_RESERVED -> PAYMENT_PENDING), refused after the reservation
+ *      deadline, in which case it cancels the expired reservation itself;
+ *   2. charges with a key stable per order;
+ *   3. records the outcome in one transaction from PAYMENT_PENDING (src/repositories/saga.ts).
+ * A redelivery for an order already PAYMENT_PENDING resumes at step 2 with the same key: the
+ * provider replays the original outcome, or refuses a voided key, so it never charges twice.
  * A message is deleted only after its outcome is committed (or found already committed).
  */
 export class PaymentWorker {
@@ -174,20 +184,22 @@ export class PaymentWorker {
     return outcome;
   }
 
-  private async process(event: OrderEventEnvelope, receiveCount: number, log: Logger): Promise<MessageOutcome> {
+  private async process(envelope: OrderEventEnvelope, receiveCount: number, log: Logger): Promise<MessageOutcome> {
+    // ORDER_CANCELLED is published to order-lifecycle-events; one that reaches this queue (e.g. from
+    // an older relay during a rollout) is valid but not ours: acknowledge it, never dead-letter it.
+    if (envelope.eventType !== 'ORDER_CREATED') {
+      log.info({ eventType: envelope.eventType }, 'event is not for the payment worker; acknowledging');
+      return 'ignored';
+    }
+    const event: OrderCreatedEnvelope = envelope;
+
     // 1. Duplicate delivery: never call the gateway or write again.
     if ((await this.deps.saga.getProcessed(event.eventId)) !== undefined) return 'duplicate';
 
     // 2. The persisted order is the source of truth for amount, customer and lines.
-    const order = await this.deps.orders.get(event.orderId, { consistent: true });
-    if (order === undefined) {
-      log.error({ reconcile: true }, 'event refers to a missing order');
-      return 'failed';
-    }
-    if (order.status !== 'INVENTORY_RESERVED') {
-      log.warn({ status: order.status }, 'order is not awaiting payment; acknowledging');
-      return 'stale';
-    }
+    const claimed = await this.claimOrResume(event.orderId, log);
+    if (typeof claimed === 'string') return claimed;
+    const order = claimed;
 
     // 3. Charge with a key stable per order: a retry after "charged but not recorded" replays.
     let decision: SagaDecision;
@@ -217,7 +229,7 @@ export class PaymentWorker {
       eventId: event.eventId,
       eventType: event.eventType,
       decision,
-      now: (this.deps.now?.() ?? new Date()).toISOString(),
+      now: this.isoNow(),
     };
     try {
       await this.deps.saga.apply(step);
@@ -246,6 +258,44 @@ export class PaymentWorker {
     }
     log.info({ cancelReason: decision.cancelReason }, 'payment declined; order cancelled and stock released');
     return 'cancelled';
+  }
+
+  /**
+   * Returns the order once it is PAYMENT_PENDING (claimed now, or claimed by an earlier delivery),
+   * or the outcome to report when there is nothing to charge.
+   */
+  private async claimOrResume(orderId: string, log: Logger): Promise<Order | MessageOutcome> {
+    // Each pass either returns or observes a status change; three passes cover
+    // reserved -> (another worker claims) -> pending.
+    for (let pass = 0; pass < 3; pass++) {
+      const order = await this.deps.orders.get(orderId, { consistent: true });
+      if (order === undefined) {
+        log.error({ reconcile: true }, 'event refers to a missing order');
+        return 'failed';
+      }
+      if (order.status === 'PAYMENT_PENDING') {
+        // Not stale: an earlier delivery claimed it and its outcome is not recorded yet.
+        if (pass === 0) log.info('order already PAYMENT_PENDING; resuming with the original payment key');
+        return order;
+      }
+      if (order.status !== 'INVENTORY_RESERVED') {
+        log.warn({ status: order.status }, 'order is not awaiting payment; acknowledging');
+        return 'stale';
+      }
+      const now = this.isoNow();
+      if ((await this.deps.claims.claim(order, now)) === 'applied') return { ...order, status: 'PAYMENT_PENDING' };
+      // Refused: the reservation expired, or another component moved the order first.
+      if ((await this.deps.claims.cancelExpired(order, now)) === 'applied') {
+        log.info('reservation expired before payment; order cancelled and stock released');
+        return 'expired';
+      }
+    }
+    log.warn('order kept changing state; leaving the message for redelivery');
+    return 'failed';
+  }
+
+  private isoNow(): string {
+    return (this.deps.now?.() ?? new Date()).toISOString();
   }
 
   private async ack(message: Message, log: Logger): Promise<void> {

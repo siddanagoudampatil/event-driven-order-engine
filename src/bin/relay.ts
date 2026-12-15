@@ -10,11 +10,14 @@ async function main(): Promise<void> {
   const dynamo = createDynamoClients(config);
   const sqs = createSqsClient(config);
   const queueUrl = await resolveQueueUrl(sqs, config.orderEventsQueue);
+  const lifecycleQueueUrl = await resolveQueueUrl(sqs, config.orderLifecycleQueue);
   const relay = new OutboxRelay({
     doc: dynamo.doc,
     outboxTable: config.outboxTable,
     shards: config.outboxPendingShards,
     sender: new SqsMessageSender(sqs, queueUrl),
+    // The payment worker consumes only ORDER_CREATED; cancellations go to their own queue.
+    routes: { ORDER_CANCELLED: new SqsMessageSender(sqs, lifecycleQueueUrl) },
     log,
     pageSize: config.relay.pageSize,
   });
@@ -26,7 +29,7 @@ async function main(): Promise<void> {
       relay.stop();
     });
   }
-  log.info({ queue: config.orderEventsQueue, table: config.outboxTable, shards: config.outboxPendingShards }, 'relay started');
+  log.info({ queue: config.orderEventsQueue, lifecycleQueue: config.orderLifecycleQueue, table: config.outboxTable, shards: config.outboxPendingShards }, 'relay started');
   await relay.run(config.relay.pollIntervalMs);
   dynamo.destroy();
   sqs.destroy();

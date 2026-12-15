@@ -33,6 +33,8 @@ const app = createApp({
   ),
   outboxPendingShards: config.outboxPendingShards,
   idempotencyTtlSeconds: config.idempotencyTtlSeconds,
+  reservationTimeoutMs: config.reconciliation.reservationTimeoutMs,
+  reconcileShards: config.reconciliation.shards,
   logger,
 });
 

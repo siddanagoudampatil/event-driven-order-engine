@@ -30,7 +30,7 @@ import { SimulatedPaymentGateway, type PaymentGateway } from '#src/payments/paym
 import { OutboxRelay, SqsMessageSender, type OutboxRelayDeps } from '#src/relay/outboxRelay';
 import { DynamoSagaRepository, type SagaRepository } from '#src/repositories/saga';
 import { PaymentWorker, type MessageOutcome } from '#src/worker/paymentWorker';
-import { loadConfig, type AppConfig, type WorkerSettings } from '#src/config';
+import { loadConfig, parseConfig, type AppConfig, type WorkerSettings } from '#src/config';
 import { createLogger, type Logger } from '#src/logger';
 import { DynamoIdempotencyRepository } from '#src/repositories/idempotency';
 import { DynamoInventoryRepository } from '#src/repositories/inventory';
@@ -39,7 +39,8 @@ import {
   type OrderCreationTables,
   type OrderCreationWriter,
 } from '#src/repositories/orderCreation';
-import { DynamoOrdersRepository } from '#src/repositories/orders';
+import { DynamoOrderTransitions, type PaymentClaimRepository } from '#src/repositories/orderTransitions';
+import { DynamoOrdersRepository, type OrdersRepository } from '#src/repositories/orders';
 import type { Inventory } from '#src/types';
 import { seedInventory, type SeedProduct } from '#scripts/seedData';
 
@@ -67,17 +68,22 @@ export class Harness {
   readonly writer: DynamoOrderCreationWriter;
   readonly processedEventsTable: string;
   readonly saga: DynamoSagaRepository;
+  readonly transitions: DynamoOrderTransitions;
   readonly sqs: SQSClient;
   readonly queueName: string;
   readonly dlqName: string;
+  readonly lifecycleQueueName: string;
+  readonly paymentAttemptsTable: string;
   queueUrl = '';
   dlqUrl = '';
+  lifecycleQueueUrl = '';
   protected readonly admin: DynamoDBClient;
   private readonly servers: Server[] = [];
   private readonly stats = new Map<string, ServerStats>();
   protected readonly suffix: string;
 
-  constructor(label: string) {
+  /** `env` is parsed like process.env on top of it, e.g. { RESERVATION_TIMEOUT_MS: '2000' }. */
+  constructor(label: string, env: Record<string, string> = {}) {
     this.suffix = `${label}-${randomUUID().slice(0, 8)}`;
     this.tables = {
       inventory: `it-Inventory-${this.suffix}`,
@@ -88,10 +94,16 @@ export class Harness {
     this.processedEventsTable = `it-ProcessedEvents-${this.suffix}`;
     this.queueName = `it-events-${this.suffix}`;
     this.dlqName = `it-dlq-${this.suffix}`;
+    this.lifecycleQueueName = `it-lifecycle-${this.suffix}`;
+    this.paymentAttemptsTable = `it-PaymentAttempts-${this.suffix}`;
     this.inventoryTable = this.tables.inventory;
     this.ordersTable = this.tables.orders;
+    loadConfig(); // loads .env into process.env, if present
+    const base = parseConfig({ ...process.env, ...env });
     this.config = {
-      ...loadConfig(),
+      ...base,
+      paymentAttemptsTable: this.paymentAttemptsTable,
+      orderLifecycleQueue: this.lifecycleQueueName,
       inventoryTable: this.tables.inventory,
       ordersTable: this.tables.orders,
       outboxTable: this.tables.outbox,
@@ -100,7 +112,7 @@ export class Harness {
       orderEventsQueue: this.queueName,
       orderEventsDlq: this.dlqName,
       // Fast retries in tests; production defaults live in src/config.ts.
-      worker: { ...loadConfig().worker, waitTimeSeconds: 1, visibilityTimeoutSeconds: 5, retryDelaySeconds: 0 },
+      worker: { ...base.worker, waitTimeSeconds: 1, visibilityTimeoutSeconds: 5, retryDelaySeconds: 0 },
     };
     this.clients = createDynamoClients(this.config);
     this.admin = new DynamoDBClient(buildDynamoClientConfig(this.config));
@@ -110,7 +122,23 @@ export class Harness {
     this.sqs = createSqsClient(this.config);
     this.saga = new DynamoSagaRepository(
       this.clients,
-      { inventory: this.tables.inventory, orders: this.tables.orders, processedEvents: this.processedEventsTable },
+      {
+        inventory: this.tables.inventory,
+        orders: this.tables.orders,
+        processedEvents: this.processedEventsTable,
+        outbox: this.tables.outbox,
+        outboxPendingShards: this.config.outboxPendingShards,
+      },
+      this.config.txRetry,
+    );
+    this.transitions = new DynamoOrderTransitions(
+      this.clients,
+      { inventory: this.tables.inventory, orders: this.tables.orders, outbox: this.tables.outbox },
+      {
+        paymentPendingTimeoutMs: this.config.reconciliation.paymentPendingTimeoutMs,
+        reconcileShards: this.config.reconciliation.shards,
+        outboxPendingShards: this.config.outboxPendingShards,
+      },
       this.config.txRetry,
     );
     this.writer = new DynamoOrderCreationWriter(this.clients, this.tables, this.config.txRetry, (id) =>
@@ -128,9 +156,29 @@ export class Harness {
     });
     return [
       simple(this.tables.inventory, 'productId'),
-      simple(this.tables.orders, 'orderId'),
+      {
+        TableName: this.tables.orders,
+        AttributeDefinitions: [
+          { AttributeName: 'orderId', AttributeType: 'S' },
+          { AttributeName: 'reconcileShard', AttributeType: 'S' },
+          { AttributeName: 'reconcileAt', AttributeType: 'S' },
+        ],
+        KeySchema: [{ AttributeName: 'orderId', KeyType: 'HASH' }],
+        GlobalSecondaryIndexes: [
+          {
+            IndexName: 'ReconcileByDeadline',
+            KeySchema: [
+              { AttributeName: 'reconcileShard', KeyType: 'HASH' },
+              { AttributeName: 'reconcileAt', KeyType: 'RANGE' },
+            ],
+            Projection: { ProjectionType: 'KEYS_ONLY' },
+          },
+        ],
+        BillingMode: 'PAY_PER_REQUEST',
+      },
       simple(this.tables.idempotency, 'keyHash'),
       simple(this.processedEventsTable, 'eventId'),
+      simple(this.paymentAttemptsTable, 'idempotencyKey'),
       {
         TableName: this.tables.outbox,
         AttributeDefinitions: [
@@ -166,7 +214,7 @@ export class Harness {
     for (const def of this.tableDefinitions()) {
       await this.admin.send(new DeleteTableCommand({ TableName: def.TableName })).catch(() => undefined);
     }
-    for (const QueueUrl of [this.queueUrl, this.dlqUrl]) {
+    for (const QueueUrl of [this.queueUrl, this.dlqUrl, this.lifecycleQueueUrl]) {
       if (QueueUrl !== '') await this.sqs.send(new DeleteQueueCommand({ QueueUrl })).catch(() => undefined);
     }
     this.admin.destroy();
@@ -197,10 +245,12 @@ export class Harness {
       }),
     );
     this.queueUrl = main.QueueUrl ?? '';
+    const lifecycle = await this.sqs.send(new CreateQueueCommand({ QueueName: this.lifecycleQueueName }));
+    this.lifecycleQueueUrl = lifecycle.QueueUrl ?? '';
   }
 
   async purgeQueues(): Promise<void> {
-    for (const QueueUrl of [this.queueUrl, this.dlqUrl]) await this.sqs.send(new PurgeQueueCommand({ QueueUrl }));
+    for (const QueueUrl of [this.queueUrl, this.dlqUrl, this.lifecycleQueueUrl]) await this.sqs.send(new PurgeQueueCommand({ QueueUrl }));
   }
 
   makeRelay(overrides: Partial<OutboxRelayDeps> = {}): OutboxRelay {
@@ -209,6 +259,7 @@ export class Harness {
       outboxTable: this.tables.outbox,
       shards: this.config.outboxPendingShards,
       sender: new SqsMessageSender(this.sqs, this.queueUrl),
+      routes: { ORDER_CANCELLED: new SqsMessageSender(this.sqs, this.lifecycleQueueUrl) },
       log: createLogger(testLogLevel()),
       pageSize: this.config.relay.pageSize,
       ...overrides,
@@ -216,13 +267,23 @@ export class Harness {
   }
 
   makeWorker(
-    options: { gateway?: PaymentGateway; saga?: SagaRepository; logger?: Logger; settings?: Partial<WorkerSettings> } = {},
+    options: {
+      gateway?: PaymentGateway;
+      saga?: SagaRepository;
+      claims?: PaymentClaimRepository;
+      orders?: OrdersRepository;
+      now?: () => Date;
+      logger?: Logger;
+      settings?: Partial<WorkerSettings>;
+    } = {},
   ): PaymentWorker {
     return new PaymentWorker({
       sqs: this.sqs,
       queueUrl: this.queueUrl,
-      orders: this.orders,
+      orders: options.orders ?? this.orders,
       saga: options.saga ?? this.saga,
+      claims: options.claims ?? this.transitions,
+      ...(options.now !== undefined ? { now: options.now } : {}),
       gateway: options.gateway ?? new SimulatedPaymentGateway(this.config.paymentDeclineAboveCents),
       settings: { ...this.config.worker, ...options.settings },
       log: options.logger ?? createLogger(testLogLevel()),
@@ -327,6 +388,8 @@ export class Harness {
       writer: options.writer ?? this.writer,
       outboxPendingShards: this.config.outboxPendingShards,
       idempotencyTtlSeconds: this.config.idempotencyTtlSeconds,
+      reservationTimeoutMs: this.config.reconciliation.reservationTimeoutMs,
+      reconcileShards: this.config.reconciliation.shards,
       // Set TEST_LOG_LEVEL=info (or debug) to see the app's structured logs during a run.
       logger: options.logger ?? createLogger(testLogLevel()),
       ...(options.newId !== undefined ? { newId: options.newId } : {}),
