@@ -70,24 +70,95 @@ Each guarantee is checked by an automated test against LocalStack 4.4.0, unless 
 
 The fuller per-feature list is in [What's implemented / How it's verified](#whats-implemented--how-its-verified).
 
-**Current test count (local).** **288 tests: 250 unit, 38 integration; 288 passed, 0 skipped, 0 failed.**
-- **Commit:** `9b1d94f` (main after the reconciler progress fix in PR #7). This docs change leaves the code and tests as they were.
+**Current test count (local).** **293 tests: 255 unit, 38 integration; 293 passed, 0 skipped, 0 failed.**
+- **Commit:** `25d9c10`. That is 288 from main plus 5 unit tests for the load-test script's guards and summaries.
 - **Environment:** a fresh clone on macOS, with no `dist/`. Node 24.24.0 and npm 11.21.3, against an isolated LocalStack 4.4.0 container with `REQUIRE_LOCALSTACK=1`, so an unreachable LocalStack fails the run instead of skipping it.
-- **Other checks:** `npm ci` and `npm audit --audit-level=high` reported 0 vulnerabilities; typecheck and `npm run check:imports` passed.
-- **In that run:**
-  - 500-request test: 100 × `201`, 400 × `409`, final 100/100/0.
-  - Idempotency race: 1 × `201`, 49 × `200`.
-  - Saga burst: 74 PAID / 26 CANCELLED.
-  - 100-order reconciliation race: 13 PAID / 87 CANCELLED, counters `reserved=13, available=87`. The splits vary from run to run.
+- **Other checks:** `npm ci` and `npm audit --audit-level=high` reported 0 vulnerabilities; typecheck, build and `npm run check:imports` passed.
+- **Coverage:** the coverage run repeated the full suite with the same result: 293 passed, 0 skipped.
 
-**Hosted CI**, separately: GitHub Actions runs the same suite on Ubuntu with Node 20.19.0 and Node 24.x, against its own LocalStack 4.4.0. For `9b1d94f` on main, [run 49578239550](https://github.com/siddanagoudampatil/event-driven-order-engine/actions/runs/49578239550) passed both jobs, including the step that fails on any skipped test. Per-job counts are in that run's job summaries, not repeated here.
+**Hosted CI**, separately: GitHub Actions runs the same suite on Ubuntu with Node 20.19.0 and Node 24.x, against its own LocalStack 4.4.0. For main at `bc66378`, [run 49584734785](https://github.com/siddanagoudampatil/event-driven-order-engine/actions/runs/49584734785) passed both jobs with 288 tests each (250 unit, 38 integration), 0 skipped.
+
+## Measurements (on LocalStack, local laptop)
+
+These numbers reflect LocalStack running in Docker on one laptop. They are not AWS capacity and don't predict how DynamoDB or SQS would perform. They were measured at commit `25d9c10`, with a clean working tree.
+
+**Environment:**
+- **Machine:** Apple M5, 10 cores, 16 GiB RAM.
+- **Software:** macOS 27.2.1 (Darwin 27.2.0), Node v24.24.0, LocalStack 4.4.0 (`localstack/localstack:4.4.0`).
+- **Docker:** 29.8.2. The engine has 10 CPUs and 8 GiB; no CPU or memory limit was set on the LocalStack container.
+
+### Coverage
+
+`npm run coverage` runs the full suite (unit and integration together: 293 passed, 0 skipped) with V8 coverage.
+
+**Scope:**
+- **Overall** means `src/` + `scripts/`. Every eligible file counts, including the 7 files no test loads; they count as 0%.
+- **Excluded:** `test/`, build output and dependencies.
+- **No thresholds:** coverage is reported, not enforced in CI.
+
+| Scope | Files | Lines | Branches | Functions | Statements |
+|---|---:|---|---|---|---|
+| Overall (`src/` + `scripts/`) | 36 | 72.85% (998/1370) | 68.11% (598/878) | 69.70% (230/330) | 70.94% (1106/1559) |
+| `src/` only | 29 | 86.30% (869/1007) | 80.00% (504/630) | 83.88% (203/242) | 84.53% (956/1131) |
+
+**Files with no covered line:**
+- `src/server.ts` and `src/bin/relay.ts`, `src/bin/worker.ts`, `src/bin/reconciler.ts`. These are the process entry points; tests build the same objects directly.
+- `scripts/seed.ts`, `scripts/coverageSummary.ts` and `scripts/ci/check-vitest-report.mjs`.
+
+`scripts/loadtest.ts` is 25% covered: only its guards and summaries are unit-tested. Per-file numbers are in [`measurements/coverage-summary-25d9c10.json`](measurements/coverage-summary-25d9c10.json).
+
+### Load: POST /orders with inventory reservation and outbox write
+
+`npm run build && npm run loadtest` ([`scripts/loadtest.ts`](scripts/loadtest.ts)) measures order creation alone. Each request is one DynamoDB transaction that reserves stock and writes the order and its outbox event, plus the idempotency key. The relay, worker and reconciler are not running.
+
+**Setup:**
+- **Instance:** the script starts its own LocalStack 4.4.0 container on a loopback port and the built API (`node dist/server.js`, `LOG_LEVEL=warn`).
+- **Refusals:** it refuses port 4566, the default endpoint, non-loopback hosts, busy ports and an existing container. It removes only what it started, also on failure or Ctrl-C.
+- **Payload:** `{"customerId":"loadtest","items":[{"productId":"<run's product>","quantity":1}]}`, with a fresh `Idempotency-Key` on every request, warm-up included.
+- **Stock:** each run orders 1 unit of its own newly seeded product, with stock 10,000,000. Nothing can return `409`.
+- **Data between runs:** the tables are shared within the instance, so the orders from the warm-up and earlier runs stay. Runs don't start from empty tables.
+- **Load:** autocannon, 50 connections, 1 request per connection at a time. A 10 s warm-up comes first (1,938 × `201`, no errors), then 3 runs of 30 s.
+
+| Run | Total responses | `201` | Other statuses | Timeouts | Connection errors | Successful req/s | p50 latency | p99 latency |
+|---|---:|---:|---|---:|---:|---:|---:|---:|
+| 1 | 5,517 | 5,517 | none | 0 | 0 | 183.7 | 270 ms | 343 ms |
+| 2 | 5,604 | 5,604 | none | 0 | 0 | 186.6 | 265 ms | 385 ms |
+| 3 | 5,472 | 5,472 | none | 0 | 0 | 182.2 | 270 ms | 406 ms |
+| **Median** | **5,517** | | | | | **183.7** | **270 ms** | **385 ms** |
+
+How to read the table:
+- **Median row:** all 3 runs were clean (every response `201`, no timeouts or errors), so all 3 count. Each median is taken over the three run-level values; the p99 median is the median of the three runs' p99s, not a p99 over all requests.
+- **In-flight requests:** each run reserved 4 to 6 more units than the `201`s it counted (5,523, 5,608 and 5,476). autocannon stops counting at 30 s, while requests still in flight commit.
+- **What limits it:** with 50 connections and about 270 ms per request, throughput is about 50 / 0.27 s ≈ 185 req/s. Latency is dominated by LocalStack's transaction handling, so this measures the emulator more than the API.
+
+**Fixed-stock check** (separate, same instance):
+- **Setup:** 500 attempts at 50 connections for a product with stock 100.
+- **Responses:** 100 × `201` and 400 × `409 INSUFFICIENT_STOCK`, with each 409 naming that product. Nothing else, and no timeouts or connection errors.
+- **Final counters:** `stock=100, reserved=100, available=0`, so there was no oversell.
+
+Raw autocannon results, warm-up included, are in [`measurements/loadtest-25d9c10.json`](measurements/loadtest-25d9c10.json).
+
+**To reproduce:**
+
+```bash
+npm ci
+npm run build
+npm run loadtest                     # starts and removes its own LocalStack on 127.0.0.1:4599, API on 3999
+                                     # (LOADTEST_LOCALSTACK_PORT, LOADTEST_API_PORT, LOADTEST_OUT override)
+
+docker run -d --name oe_cov_localstack -p 127.0.0.1:4584:4566 -e SERVICES=sqs,dynamodb -e AWS_DEFAULT_REGION=us-east-1 \
+  -v "$PWD/scripts/localstack-init.sh:/etc/localstack/init/ready.d/localstack-init.sh:ro" localstack/localstack:4.4.0
+scripts/ci/wait-for-localstack.sh oe_cov_localstack http://localhost:4584
+AWS_ENDPOINT=http://localhost:4584 REQUIRE_LOCALSTACK=1 npm run coverage
+docker rm -f oe_cov_localstack
+```
 
 ## Known limits
 
 - **LocalStack only.** Verification was against LocalStack 4.4.0, which emulates DynamoDB and SQS.
   - The repository has no verified AWS deployment and no infrastructure as code. Setting `AWS_ENDPOINT=aws` points the clients at real AWS, but no run there is recorded.
   - LocalStack never produced a real DynamoDB transaction conflict, so conflict retries are covered by unit tests only.
-  - The 500-request results come from one LocalStack container on one machine. They show correctness under concurrency, not throughput or scale. On a LocalStack limited to 0.5 CPU, those tests fail with `503`s (see [Connection timeout under load](#connection-timeout-under-load)).
+  - The 500-request results come from one LocalStack container on one machine. They show correctness under concurrency, not throughput or scale. The load numbers in [Measurements](#measurements-on-localstack-local-laptop) are LocalStack numbers, not AWS capacity. On a LocalStack limited to 0.5 CPU, those tests fail with `503`s (see [Connection timeout under load](#connection-timeout-under-load)).
 - **Simulated payment provider.** There is no live payment integration.
   - `SimulatedPaymentGateway` approves or declines by rule (a `decline-` customer prefix, or an amount limit).
   - Its `PaymentAttempts` table stands in for a provider's own records.
@@ -721,6 +792,9 @@ scripts/localstack-init.sh        # Idempotent tables, TTL, queues, DLQ redrive
 scripts/ci/                       # CI: LocalStack readiness, no-skip check of the Vitest report
 scripts/backfillReservationDeadlines.ts # One-off: deadlines for orders from earlier milestones
 scripts/importGuard.ts            # npm run check:imports: no ../ imports, no test/script aliases in src
+scripts/loadtest.ts               # npm run loadtest: dedicated LocalStack + built API + autocannon
+scripts/coverageSummary.ts        # npm run coverage: totals overall (src/ + scripts/) and for src/
+measurements/                     # Raw load-test and coverage results, named by commit
 .github/workflows/ci.yml          # GitHub Actions: Node matrix, audit, LocalStack integration tests
 ```
 
@@ -728,7 +802,7 @@ scripts/importGuard.ts            # npm run check:imports: no ../ imports, no te
 
 ## Dependencies and security
 
-`npm audit` reports **0 vulnerabilities**, including dev dependencies.
+`npm audit` reports **0 vulnerabilities**, including dev dependencies. Dev-only tooling includes `@vitest/coverage-v8` (pinned to the installed Vitest, 4.1.12) and `autocannon` 9 for the load test.
 
 **Zod 3 → 4.6.7 ([GHSA-mrhx-c7xc-m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5)).** Zod 3 recorded one issue for every invalid array element, with no limit. The upgrade fixes that. In addition, request `items` and event `payload.items` are now length-checked before any element is validated, and 400 bodies and worker logs are capped (see [API](#api)).
 

@@ -22,5 +22,6 @@ yarn-error.log*
 .DS_Store
 Thumbs.db
 
-# Test reports (CI no-skip check)
+# Test reports (CI no-skip check) and coverage output
 vitest-report.json
+coverage/

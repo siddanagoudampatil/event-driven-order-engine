@@ -17,6 +17,16 @@ export default defineConfig({
     // Integration files each create their own tables; running files one at a time keeps the
     // concurrency test from competing with other suites for LocalStack. Unit tests are fast.
     fileParallelism: false,
+    // `npm run coverage`. Measured files: src/ and scripts/, every eligible file included even if no
+    // test loads it (it then counts as 0%). test/, generated output and dependencies are excluded.
+    // No thresholds: coverage is reported, not enforced.
+    coverage: {
+      provider: 'v8',
+      include: ['src/**/*.{ts,mts,cts,js,mjs,cjs}', 'scripts/**/*.{ts,mts,cts,js,mjs,cjs}'],
+      exclude: ['test/**', 'dist/**', 'coverage/**', 'node_modules/**', '**/*.d.ts'],
+      reporter: ['text', 'json-summary', 'json'],
+      reportsDirectory: 'coverage',
+    },
     projects: [
       {
         ...sourceConditions,
