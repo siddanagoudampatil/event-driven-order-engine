@@ -102,9 +102,10 @@ export class DynamoPaymentAttemptStore implements PaymentAttemptStore {
         new UpdateCommand({
           TableName: this.tableName,
           Key: { idempotencyKey: key },
-          UpdateExpression: `SET #st = :final, finishedAt = :at, ${detail} = :detail`,
+          // `reference` is a DynamoDB reserved word, so both names go through placeholders.
+          UpdateExpression: 'SET #st = :final, finishedAt = :at, #detail = :detail',
           ConditionExpression: '#st = :inflight',
-          ExpressionAttributeNames: { '#st': 'state' },
+          ExpressionAttributeNames: { '#st': 'state', '#detail': detail },
           ExpressionAttributeValues: {
             ':final': fields.state,
             ':at': at,
