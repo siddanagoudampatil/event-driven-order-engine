@@ -6,7 +6,8 @@ An order backend in Node.js and TypeScript that **prevents overselling inventory
 
 - **Order API:** each order is **one DynamoDB transaction**. It reserves stock with guarded updates, writes the order, writes an `ORDER_CREATED` event to a **transactional outbox** and, when the client sends an `Idempotency-Key`, claims that key. All of it commits, or none of it.
 - **Outbox relay:** a separate process publishes pending events to SQS.
-- **Payment worker:** a separate process that runs the saga's payment step. It moves each order to `PAID`, or to `CANCELLED` with its stock released, exactly once per event, even when SQS delivers the event more than once.
+- **Payment worker:** a separate process that runs the saga's payment step. It claims each order (`PAYMENT_PENDING`) before charging, then moves it to `PAID`, or to `CANCELLED` with its stock released, exactly once per event, even when SQS delivers the event more than once.
+- **Reconciler:** a separate process that guarantees no order stays reserved forever. It cancels reservations nobody claimed within `RESERVATION_TIMEOUT_MS` (15 min), and resolves stuck payments from the payment provider's actual outcome, never on a timer alone.
 
 In the tested scenario, 500 concurrent single-unit orders against 100 units gave exactly 100 orders with no oversell. After the relay and worker drained, the inventory counters matched the payment outcomes exactly (see [Observed results](#observed-results-localstack-440)).
 
@@ -25,20 +26,35 @@ flowchart LR
   W -->|charge, key order-&lt;id&gt;| PG[PaymentGateway<br/>simulated]
   W -->|"approved: one tx → PAID<br/>declined: one tx → CANCELLED + release stock<br/>+ ProcessedEvents(eventId)"| DDB
   Q -.->|after 5 receives<br/>RedrivePolicy| DLQ[[SQS order-events-dlq]]
+  REC[Reconciler<br/>npm run reconciler] -->|query sparse index ReconcileByDeadline<br/>then conditional writes| DDB
+  REC -->|lookup / void, same key| PG
+  R -->|ORDER_CANCELLED| LQ[[SQS order-lifecycle-events]]
 ```
 
 ### Order state machine
 
 ```
-          POST /orders (one transaction)
-                    │
-                    ▼
-          INVENTORY_RESERVED ──── payment approved ────▶ PAID      (stock stays reserved)
-                    │
-                    └──────────── payment declined ────▶ CANCELLED (stock released, once)
+     POST /orders (one transaction)
+               │
+               ▼
+     INVENTORY_RESERVED ── worker claims, before the deadline ──▶ PAYMENT_PENDING ── approved ──▶ PAID
+               │                                                       │            (stock stays reserved)
+               │ deadline passed, never claimed                        │ declined, or the provider
+               │ (reconciler or worker)                                │ voided an attempt that can no longer charge
+               ▼                                                       ▼
+     CANCELLED (RESERVATION_EXPIRED)                         CANCELLED (PAYMENT_DECLINED, PAYMENT_VOIDED, ...)
+     stock released once + ORDER_CANCELLED                   stock released once + ORDER_CANCELLED
 ```
 
-The worker only moves an order out of `INVENTORY_RESERVED`. Both transitions are conditional on that status and commit atomically with a `ProcessedEvents` record, so neither can happen twice. `GET /orders/:id` shows the current status, plus `paidAt`/`paymentReference` or `cancelledAt`/`cancelReason`.
+| Transition | Owner | Condition on the Orders item |
+|---|---|---|
+| (new) → `INVENTORY_RESERVED` | API | `attribute_not_exists(orderId)` |
+| `INVENTORY_RESERVED` → `PAYMENT_PENDING` | worker | `#s = :reserved AND (attribute_not_exists(reservationExpiresAt) OR reservationExpiresAt > :now)` |
+| `INVENTORY_RESERVED` → `CANCELLED` | reconciler, or the worker when its claim is refused | `#s = :reserved AND reservationExpiresAt <= :now` |
+| `PAYMENT_PENDING` → `PAID` | worker (charge approved) or reconciler (provider says approved) | `#s = :pending` |
+| `PAYMENT_PENDING` → `CANCELLED` | worker (declined) or reconciler (declined, or a confirmed void) | `#s = :pending` |
+
+Everything else is forbidden, including the old direct `INVENTORY_RESERVED → PAID` and any move out of `CANCELLED` ([`src/domain/orderLifecycle.ts`](src/domain/orderLifecycle.ts), tested pair by pair). Because every transition conditions on the current status, exactly one of two racing writers wins and the loser writes nothing. Stock is released only by the transitions into `CANCELLED`, in the same transaction as the status change, so it is released at most once. `GET /orders/:id` shows the current status, plus `paidAt`/`paymentReference` or `cancelledAt`/`cancelReason`; the reconciliation fields (`reservationExpiresAt`, `reconcileShard`, `reconcileAt`, `paymentClaimedAt`) stay internal.
 
 ---
 
@@ -54,12 +70,42 @@ The worker only moves an order out of `INVENTORY_RESERVED`. Both transitions are
 | **Saga**: approved → `PAID` with stock still reserved. Declined → `CANCELLED`, with stock returned exactly once under double and triple delivery. Orders over the amount limit are declined. | [`saga.test.ts`](test/integration/saga.test.ts), [`saga.test.ts` (unit)](test/unit/saga.test.ts) |
 | **Retries and DLQ**: a `flaky-` payment fails on the first delivery and succeeds on redelivery. The retry is handled by a fresh worker and gateway object inside the same test process, which simulates a restart; it is not a separate OS process. "Payment succeeded, saga write didn't commit" retries with the same payment key: one charge, one transition. Poison messages reach the DLQ after 5 receives without changing order state or stock. | [`saga.test.ts`](test/integration/saga.test.ts) |
 | **Concurrency + saga**: 500 requests for 100 units, then relay + worker with a decline subset. Exact paid/cancelled counts; `reserved = paid`, `available = cancelled`. Re-delivering every event changes nothing. | [`sagaConcurrency.test.ts`](test/integration/sagaConcurrency.test.ts) |
+| **Reservation timeouts and reconciliation** (`RESERVATION_TIMEOUT_MS=2000`, injected clocks, no sleeping until a deadline):<ul><li>an order whose event dead-letters (DLQ depth checked first) is cancelled at its deadline, not 1 ms before, with stock restored and one `ORDER_CANCELLED` on the lifecycle queue;</li><li>both sides of the worker/reconciler race;</li><li>redelivery of a `PAYMENT_PENDING` order resumes with the original payment key;</li><li>a crash after the provider recorded `IN_FLIGHT`: a fresh attempt is left alone, a stale one is voided and cancelled, and a paused worker that resumes after the void neither charges nor releases stock;</li><li>stuck payments resolve to approved, declined or voided;</li><li>100 orders raced near expiry;</li><li>a second reconciler pass changes nothing;</li><li>the backfill.</li></ul> | [`reconciliation.test.ts`](test/integration/reconciliation.test.ts), [`reconciler.test.ts`](test/unit/reconciler.test.ts), [`orderLifecycle.test.ts`](test/unit/orderLifecycle.test.ts), [`orderTransitions.test.ts`](test/unit/orderTransitions.test.ts), [`workerClaim.test.ts`](test/unit/workerClaim.test.ts), [`paymentRecovery.test.ts`](test/unit/paymentRecovery.test.ts) |
 | **Input and HTTP behaviour**: strict input (client-sent prices, status and ids → `400`), a malformed `Idempotency-Key` → `400`, sanitized `500`, `503` with `Retry-After` | [`schemas.test.ts`](test/unit/schemas.test.ts), [`app.test.ts`](test/unit/app.test.ts) |
 | **Configuration**: dummy credentials only for LocalStack, real-AWS opt-in, the long poll must fit inside the SQS request timeout | [`config.test.ts`](test/unit/config.test.ts) |
 
 ### Observed results (LocalStack 4.4.0)
 
-Two runs are recorded here. They are different runs of different test counts:
+**Milestone 3 fresh-clone run (284 tests), at commit `686f5f7`.** The branch was cloned fresh twice and tested against an isolated LocalStack started with the new init hook:
+- **Node 24.24.0** (host) and **Node 20.19.0** (container), each from its own clone with no `dist/`.
+- On both, `npm ci` (0 vulnerabilities), typecheck and `npm run check:imports` passed.
+- On both, **284 tests passed: 247 unit, 37 integration, 0 skipped.**
+- The CI readiness script confirmed 6 tables ACTIVE, `ReconcileByDeadline` ACTIVE and 3 queues.
+- The existing guarantees held on both:
+
+  | | Node 24.24.0 | Node 20.19.0 |
+  |---|---|---|
+  | 500-request test | 100 × `201`, 400 × `409`, final 100/100/0, one outbox record per order | same |
+  | Idempotency race | 1 × `201`, 49 × `200` | same |
+  | Saga burst | PAID 74, CANCELLED 26 | PAID 76, CANCELLED 24 |
+
+- **The 100-order reconciliation race.** The worker's clock was set just before every reservation deadline and the reconciler's just after, and both ran at once:
+
+  | | Node 24.24.0 | Node 20.19.0 |
+  |---|---|---|
+  | PAID | 10 | 11 |
+  | CANCELLED | 90 (87 `RESERVATION_EXPIRED`, 3 `PAYMENT_DECLINED`) | 89 (85 `RESERVATION_EXPIRED`, 4 `PAYMENT_DECLINED`) |
+  | Writes that lost a race, as counted by the reconciler | 7 | 8 |
+  | Final counters | `reserved=10`, `available=90` | `reserved=11`, `available=89` |
+
+  The split varies by run; the test asserts the invariants, not the split. Every order ended `PAID` or `CANCELLED`, the counters matched the outcomes, there was one `ORDER_CANCELLED` per cancelled order, and no cancelled order had an approved charge.
+- **Process smoke test (Node 24.24.0, by hand, `RESERVATION_TIMEOUT_MS=3000`):**
+  - From source, with the API, relay and `npm run reconciler` running and no worker, an order went from `INVENTORY_RESERVED` to `CANCELLED (RESERVATION_EXPIRED)` within 7 s. With the worker started, the next order reached `PAID`.
+  - SIGTERM stopped the reconciler after its in-flight pass.
+  - The build emits `dist/bin/reconciler.js`. With plain `node`, the built API and reconciler cancelled an expired order the same way.
+- **Init hook on an older environment:** run against an environment set up by main's earlier hook, it added the index to the existing Orders table and kept its data. A second run changed nothing.
+
+Two earlier runs are also recorded here. They are different runs of different test counts:
 
 1. **Historical fresh-clone run (145 tests), at commit `249202d`**, before the Zod 4 and Vitest 4 upgrades. Its details follow.
 2. **Fresh-clone run of the upgraded branch (161 tests), at commit `f405106`**, after the Zod 4 and Vitest 4 commits. See [Fresh-clone verification of the upgraded branch](#fresh-clone-verification-of-the-upgraded-branch).
@@ -131,11 +177,15 @@ The same instance also passed the setup and manual checks again:
 - **Unit tests only:**
   - retries on `TransactionConflict`, transaction-in-progress and throttling, and the `503` when the budget runs out. **Real DynamoDB transaction conflicts were not reproduced**: LocalStack 4.4.0 never produced one, even with 60 concurrent transactions on one item;
   - the worker's handling of an ambiguous saga write.
-- **Manual only:** SIGINT/SIGTERM graceful shutdown of the relay and worker.
+- **Automated against LocalStack, reconciliation:** every scenario in the reconciliation row above, with the worker, the reconciler and the simulated provider in one test process. The worker and reconciler use separate provider instances over the shared `PaymentAttempts` table, as the two processes do.
+- **Manual only:**
+  - SIGINT/SIGTERM graceful shutdown of the relay, worker and reconciler;
+  - the reconciler running as its own process (see the smoke test above).
+- **Not tested:** two reconciler processes running at once. Every write is conditional, so this should be safe, but no test runs it.
 - **Load limit:** see [Connection timeout under load](#connection-timeout-under-load). On a severely CPU-starved LocalStack, the 500-request tests can still fail.
 - **Not tested:** the visibility heartbeat that extends a message's visibility during slow processing.
 - **Not verified:**
-  - Payment idempotency across process restarts. `SimulatedPaymentGateway` remembers keys in memory, and the tests share one instance between the two attempts. In production this guarantee depends on the payment provider honouring idempotency keys.
+  - A real payment provider's guarantees. `SimulatedPaymentGateway` records attempts in the `PaymentAttempts` table, which stands in for the provider's own database. Recovery relies on the provider honouring idempotency keys, reporting in-flight attempts, and voiding an attempt so it can never charge. A real integration must confirm the provider offers equivalents.
   - Behaviour on real AWS.
 
 #### Connection timeout under load
@@ -264,13 +314,17 @@ Because nothing partial can commit, milestone 1's release-on-failure compensatio
 
 `npm run worker` ([`src/worker/paymentWorker.ts`](src/worker/paymentWorker.ts)) long-polls `order-events-queue` (up to 10 messages, `WaitTimeSeconds` 10, which fits inside the 30 s SQS request timeout) and, for each message:
 
-1. **Validates** the body with zod. An invalid body, an unknown `eventType` or an unknown `schemaVersion` is logged and **left unacked**, so SQS redrives it to the DLQ. `payload.items` longer than 97 is rejected before any item is validated, and the logged reason is capped at a few issues and a bounded length.
+1. **Validates** the body with zod. An invalid body, an unknown `eventType` or an unknown `schemaVersion` is logged and **left unacked**, so SQS redrives it to the DLQ. A valid `ORDER_CANCELLED` (which belongs on `order-lifecycle-events`, for example from an older relay during a rollout) is acked as `ignored`, never dead-lettered. `payload.items` longer than 97 is rejected before any item is validated, and the logged reason is capped at a few issues and a bounded length.
 2. **Deduplicates:** a consistent read of `ProcessedEvents[eventId]`. If the event is already there, the worker acks and stops; the gateway is never called.
-3. **Loads the order** with a consistent read. The persisted order is the source of truth for amount, customer and lines. If it is no longer `INVENTORY_RESERVED`, the worker acks.
-4. **Charges** through `PaymentGateway`, with idempotency key `order-<orderId>`.
+3. **Loads the order** with a consistent read. The persisted order is the source of truth for amount, customer and lines. Then:
+   - **`INVENTORY_RESERVED`:** claims it (`→ PAYMENT_PENDING`, a conditional update). The claim is refused once the reservation deadline has passed; the worker then cancels the expired reservation itself (`expired`) and acks.
+   - **`PAYMENT_PENDING`:** an earlier delivery claimed it and its outcome is not recorded yet. This is **not** stale: the worker resumes at step 4 with the same key.
+   - **`PAID` or `CANCELLED`:** acks (`stale`) without charging or writing.
+4. **Charges** through `PaymentGateway`, with idempotency key `order-<orderId>`. A redelivery gets the original outcome back. A key the reconciler voided is declined with `PAYMENT_VOIDED` without charging.
 5. **Commits** one transaction (see [`src/repositories/saga.ts`](src/repositories/saga.ts)):
-   - **Approved:** `Put ProcessedEvents` (`attribute_not_exists(eventId)`) and `INVENTORY_RESERVED → PAID` with `paidAt` and `paymentReference`.
-   - **Declined:** `Put ProcessedEvents`, `INVENTORY_RESERVED → CANCELLED` with `cancelReason`, and for each line `reserved -= q, available += q` (guarded `reserved >= q`). The release commits only together with the status change and the event record, so stock is never released twice.
+   - **Approved:** `Put ProcessedEvents` (`attribute_not_exists(eventId)`) and `PAYMENT_PENDING → PAID` with `paidAt` and `paymentReference`.
+   - **Declined:** `Put ProcessedEvents`, `PAYMENT_PENDING → CANCELLED` with `cancelReason`, for each line `reserved -= q, available += q` (guarded `reserved >= q`), and an `ORDER_CANCELLED` outbox event. That is at most 100 actions, exactly the limit at 97 products. The release commits only together with the status change and the event record, so stock is never released twice.
+   - Both moves remove the order from the reconciliation index. If the reconciler moved the order first, the condition fails and the worker acks (`stale`).
 6. **Deletes the message only after a committed outcome**, or after confirming one was already committed.
 
 | Failure | Behaviour |
@@ -280,7 +334,8 @@ Because nothing partial can commit, milestone 1's release-on-failure compensatio
 | Payment succeeded, saga write failed (contention, error) | Not deleted. On redelivery the gateway receives the **same key** and returns the same outcome and reference: one payment effect, one transition. **A real provider must honour idempotency keys** for this to hold; Stripe-style APIs do. |
 | Saga write ambiguous (timeout) | Consistent read of `ProcessedEvents`. The message is deleted only if the commit is visible; otherwise it is left for redelivery. |
 | Slow processing | A heartbeat extends visibility every `visibility/2` seconds, for at most `WORKER_MAX_PROCESSING_SECONDS`. After that, a stuck message becomes visible again. The heartbeat is not covered by any test. |
-| Poison message | Received 5 times, then moved to `order-events-dlq` by SQS. **Redrive changes no order state and releases no stock.** The order stays `INVENTORY_RESERVED` until an operator acts on the dead letter. |
+| Poison message | Received 5 times, then moved to `order-events-dlq` by SQS. **Redrive changes no order state and releases no stock.** If the order was never claimed, the reconciler cancels it at its reservation deadline. |
+| Crash after the claim | The order is `PAYMENT_PENDING`. Redelivery resumes with the same key. If none comes, the reconciler resolves it from the provider's outcome (see below). |
 
 The `SimulatedPaymentGateway` is deterministic:
 - it declines when `totalAmountCents > PAYMENT_DECLINE_ABOVE_CENTS` or `customerId` starts with `decline-`;
@@ -291,19 +346,62 @@ Logs for each event include `eventId`, `orderId` and `receiveCount`.
 
 ---
 
+## Reservation timeouts and reconciliation
+
+`npm run reconciler` ([`src/reconciler/reconciler.ts`](src/reconciler/reconciler.ts)) makes sure no order stays `INVENTORY_RESERVED` or `PAYMENT_PENDING` forever: an event in the DLQ, a worker that is down, or a stuck relay. Every `RECONCILER_INTERVAL_MS` (default 30 s) it:
+
+1. **Finds candidates without a table scan.** For each shard it queries the sparse `ReconcileByDeadline` index on Orders (`reconcileShard = R#n AND reconcileAt <= now`, oldest first, up to `RECONCILER_BATCH_SIZE`). Only live orders carry the index keys:
+   - an `INVENTORY_RESERVED` order is indexed at its `reservationExpiresAt` (`createdAt + RESERVATION_TIMEOUT_MS`);
+   - a `PAYMENT_PENDING` order is indexed at its claim time + `PAYMENT_PENDING_TIMEOUT_MS`;
+   - terminal moves remove the keys.
+2. **Re-reads each candidate consistently.** The index is eventually consistent, so it only nominates candidates.
+3. **Acts with conditional writes:**
+   - **Expired reservation:** `→ CANCELLED (RESERVATION_EXPIRED)`, conditioned on the status *and* the deadline, with the stock release and the `ORDER_CANCELLED` outbox event in the same transaction (at most 99 actions).
+   - **Stuck payment:** asks the provider about `order-<orderId>`, the same key the worker used:
+
+     | Provider answer | Action |
+     |---|---|
+     | approved | `→ PAID` with the provider's reference |
+     | declined | `→ CANCELLED` with the provider's reason |
+     | in flight and still active (the provider decides) | left alone, checked again after `PAYMENT_ATTEMPT_WINDOW_MS` |
+     | not found, or in flight but older than the provider's attempt window | `voidAttempt`, a conditional provider-side void: if it voids, `→ CANCELLED (PAYMENT_VOIDED)`; if an approval or decline won the race, act on that; if refused, check again later |
+     | no answer (provider error) | left `PAYMENT_PENDING`, logged with `investigate: true` |
+
+     A missing record or an expired timer alone never cancels an order. Only a definitive decline or a confirmed void does.
+4. **Logs one `reconcile tick` line per pass**, with counts: `candidates`, `expiredCancelled`, `paymentPaid`, `paymentCancelled`, `skippedNotDue`, `skippedRace`, `skippedInFlight`, `unresolved`, `errors` and `durationMs`.
+   - **Shutdown:** on SIGINT/SIGTERM it finishes the in-flight pass and exits.
+   - **Several instances:** every write is conditional, so running more than one reconciler is safe. This isn't covered by a test.
+
+**The payment provider stand-in.** `SimulatedPaymentGateway` records one attempt per key (`IN_FLIGHT`, then `APPROVED` or `DECLINED`) in the `PaymentAttempts` table, so the worker and reconciler processes see the same outcomes across restarts.
+- Finalizing requires `IN_FLIGHT`.
+- Voiding requires "no attempt, or `IN_FLIGHT` older than the window".
+- Both are conditional writes, so a void and a late finalize can never both win.
+
+**Late events.** A worker message for an order the reconciler already cancelled is acked as `stale`, with no charge and no write. Each `ORDER_CANCELLED` event has an id derived from the orderId, so a retry cannot add a second one.
+
+**Orders from earlier milestones** have no deadline. The worker can still claim them, and its claim puts them in the index. To give still-reserved ones a deadline, run the one-off backfill:
+- `npm run backfill:reservation-deadlines -- --dry-run`, then without `--dry-run`.
+- It scans Orders once; that is acceptable for a migration, but the reconciler itself never scans.
+- Its updates are conditional, so it is safe to re-run.
+- Orders whose deadline has already passed become due immediately.
+
+---
+
 ## Tables and queues
 
 | Resource | Key | Purpose |
 |---|---|---|
 | `Inventory` | `productId` | Counters: `stock`, `available`, `reserved`, `priceCents` |
-| `Orders` | `orderId` | Order and saga status |
+| `Orders` | `orderId`; GSI `ReconcileByDeadline` (`reconcileShard`, `reconcileAt`), sparse, keys only | Order and saga status, plus internal reconciliation fields |
 | `Outbox` | `eventId`; GSI `PendingByShard` (`pendingShard`, `occurredAt`), sparse | Events awaiting publication, plus `publishedAt` for those already published |
 | `IdempotencyKeys` | `keyHash`; TTL on `expiresAtEpochSeconds` | `requestHash`, `orderId`, `expiresAt` |
 | `ProcessedEvents` | `eventId` | The worker's record of each consumed event and its outcome |
+| `PaymentAttempts` | `idempotencyKey` | The simulated provider's own record of each payment attempt |
 | `order-events-queue` | | Visibility timeout 30 s; RedrivePolicy `maxReceiveCount=5` → DLQ |
 | `order-events-dlq` | | Dead letters, retained 14 days |
+| `order-lifecycle-events` | | `ORDER_CANCELLED` events. No consumer yet; the payment worker never reads it |
 
-`scripts/localstack-init.sh` creates all of these idempotently. When the queue already exists, it re-applies the queue attributes, so an older environment picks up the DLQ.
+`scripts/localstack-init.sh` creates all of these idempotently. When the queue already exists, it re-applies the queue attributes, so an older environment picks up the DLQ. When Orders exists without `ReconcileByDeadline`, it adds the index with `UpdateTable` and waits until it is ACTIVE; existing orders are kept.
 
 Orders created by milestone 1 remain readable: the saga fields are optional. They have no outbox events, and none are backfilled.
 
@@ -330,9 +428,10 @@ npm run seed               # reset local inventory. Run this BEFORE serving traf
 npm run dev                # API on http://localhost:3000
 npm run relay              # in a second terminal: outbox -> SQS
 npm run worker             # in a third terminal: payment saga step
+npm run reconciler         # in a fourth terminal: expired reservations and stuck payments
 ```
 
-If your LocalStack container was created before milestone 2, recreate it so the init hook adds the new tables and queues: `docker compose down && docker compose up -d && npm run seed`. LocalStack keeps data in memory here, so **removing the container discards all of its tables, queues and orders**.
+If your LocalStack container was created before milestone 3, restart it so the init hook adds the new index, table and queue: `docker compose restart`. The hook upgrades the Orders table in place. A container created before milestone 2 needs recreating: `docker compose down && docker compose up -d && npm run seed`. LocalStack keeps data in memory here, so **removing the container discards all of its tables, queues and orders**.
 
 ```bash
 curl -s -X POST http://localhost:3000/orders \
@@ -357,7 +456,7 @@ npm run test:integration
 
 Vitest 4 switches to a minimal reporter (summary and failures only) when it detects an AI coding agent in the environment. In that case, run `npm test -- --reporter=default` to see per-file results and the diagnostics the concurrency and saga tests print.
 
-`npm run build` compiles `src/` to `dist/`, and `npm start` runs the built API. The relay and worker handle SIGINT/SIGTERM by finishing the in-flight batch (the worker also waits for its current long poll, at most `WORKER_WAIT_TIME_SECONDS`) and then exiting. This was checked by hand, not by an automated test. Logs are JSON (Pino); pipe them through `npx pino-pretty` to read them.
+`npm run build` compiles `src/` to `dist/`, and `npm start` runs the built API. The relay, worker and reconciler handle SIGINT/SIGTERM by finishing the in-flight batch (the worker also waits for its current long poll, at most `WORKER_WAIT_TIME_SECONDS`) and then exiting. This was checked by hand, not by an automated test. Logs are JSON (Pino); pipe them through `npx pino-pretty` to read them.
 
 ### Continuous integration
 
@@ -448,8 +547,12 @@ All configuration goes through [`src/config.ts`](src/config.ts) (zod-validated).
 | Variable | Default | Notes |
 |---|---|---|
 | `AWS_ENDPOINT` | `http://localhost:4566` | Set to `aws` to use **real AWS** with the default credential chain |
-| `INVENTORY_TABLE`, `ORDERS_TABLE`, `OUTBOX_TABLE`, `IDEMPOTENCY_TABLE`, `PROCESSED_EVENTS_TABLE` | `Inventory`, `Orders`, `Outbox`, `IdempotencyKeys`, `ProcessedEvents` | Match `scripts/localstack-init.sh` |
-| `ORDER_EVENTS_QUEUE`, `ORDER_EVENTS_DLQ` | `order-events-queue`, `order-events-dlq` | |
+| `INVENTORY_TABLE`, `ORDERS_TABLE`, `OUTBOX_TABLE`, `IDEMPOTENCY_TABLE`, `PROCESSED_EVENTS_TABLE`, `PAYMENT_ATTEMPTS_TABLE` | `Inventory`, `Orders`, `Outbox`, `IdempotencyKeys`, `ProcessedEvents`, `PaymentAttempts` | Match `scripts/localstack-init.sh` |
+| `ORDER_EVENTS_QUEUE`, `ORDER_EVENTS_DLQ`, `ORDER_LIFECYCLE_QUEUE` | `order-events-queue`, `order-events-dlq`, `order-lifecycle-events` | |
+| `RESERVATION_TIMEOUT_MS` | `900000` (15 min) | An unclaimed reservation is cancelled after `createdAt +` this. 1 s to 7 days |
+| `PAYMENT_PENDING_TIMEOUT_MS` | `1800000` (30 min) | When the reconciler first asks the provider about a claimed order. Must exceed `WORKER_MAX_PROCESSING_SECONDS` and `PAYMENT_ATTEMPT_WINDOW_MS` |
+| `PAYMENT_ATTEMPT_WINDOW_MS` | `60000` | Simulated provider: an unfinished attempt older than this can never charge and may be voided. Also the recheck delay |
+| `RECONCILER_INTERVAL_MS`, `RECONCILER_BATCH_SIZE`, `RECONCILE_SHARDS` | `30000`, `25`, `4` | Changing the shard count needs the backfill re-run |
 | `IDEMPOTENCY_TTL_HOURS` | `24` | Logical key lifetime |
 | `TX_MAX_ATTEMPTS`, `TX_BASE_DELAY_MS`, `TX_MAX_DELAY_MS` | `8`, `25`, `1000` | Transaction retry budget (full jitter) |
 | `OUTBOX_PENDING_SHARDS` | `4` | Partitions of the pending index |
@@ -486,6 +589,9 @@ The server sets `orderId`, timestamps, unit prices (taken from inventory), total
 src/
 ├── app.ts, server.ts             # HTTP API (createApp) and its process
 ├── bin/relay.ts, bin/worker.ts   # npm run relay / npm run worker (graceful shutdown)
+├── bin/reconciler.ts             # npm run reconciler (graceful shutdown)
+├── domain/orderLifecycle.ts      # The state machine: every allowed transition, its owner and condition
+├── reconciler/reconciler.ts      # Expired reservations and stuck payments
 ├── config.ts, logger.ts, errors.ts
 ├── aws/clients.ts                # DynamoDB (default / no-retry) and SQS clients
 ├── domain/orderMath.ts           # Line aggregation, 97-product limit, overflow-safe totals
@@ -496,18 +602,21 @@ src/
 │   ├── inventoryActions.ts       # Guarded reserve/release actions, condition-failure diagnosis
 │   ├── idempotency.ts            # Key format, hashing, canonical request hash, record reads
 │   ├── saga.ts                   # PAID / CANCELLED+release transactions, ProcessedEvents
+│   ├── orderTransitions.ts       # Claim, expiry cancellation, payment resolution, reschedule
 │   ├── inventory.ts, orders.ts   # Reads
 │   └── dynamoErrors.ts           # Definite vs ambiguous failure classification
 ├── services/orderService.ts      # Create / replay / resolve-unknown-outcome policy
 ├── relay/outboxRelay.ts          # Polling relay
 ├── worker/paymentWorker.ts       # Saga payment step
-├── payments/paymentGateway.ts    # PaymentGateway + deterministic simulator
+├── payments/paymentGateway.ts    # PaymentGateway, recovery (lookup / void) + deterministic simulator
+├── payments/paymentAttemptStore.ts # The simulator's attempt records: in memory or DynamoDB
 ├── types/index.ts                # Zod schemas: orders, inventory, events, idempotency
 └── validation.ts                 # Caps on validation issues in HTTP responses and worker logs
 test/unit/                        # No external dependencies
 test/integration/                 # LocalStack: per-test-file tables and queues; REQUIRE_LOCALSTACK gate
 scripts/localstack-init.sh        # Idempotent tables, TTL, queues, DLQ redrive
 scripts/ci/                       # CI: LocalStack readiness, no-skip check of the Vitest report
+scripts/backfillReservationDeadlines.ts # One-off: deadlines for orders from earlier milestones
 scripts/importGuard.ts            # npm run check:imports: no ../ imports, no test/script aliases in src
 .github/workflows/ci.yml          # GitHub Actions: Node matrix, audit, LocalStack integration tests
 ```
@@ -554,17 +663,36 @@ Pending records are spread over 4 shards so the index has no single hot partitio
 
 FIFO queues would add ordering and 5-minute deduplication, but cost throughput and still wouldn't cover a relay that re-sends after 5 minutes.
 
-**DLQ policy.** After 5 receives (`maxReceiveCount=5`, 30 s visibility), a message moves to `order-events-dlq`, which is retained for 14 days. The worker never deletes a message it couldn't process, so invalid payloads, unknown event types and repeated failures all end up there rather than being dropped. Moving to the DLQ is deliberately **not** a business decision: it doesn't cancel the order or release stock, because a poison message says nothing about whether the customer should pay. The order waits in `INVENTORY_RESERVED` for an operator or the reconciliation job. Transient payment failures use a short visibility delay, so they retry quickly and only reach the DLQ if they persist.
+**DLQ policy.** After 5 receives (`maxReceiveCount=5`, 30 s visibility), a message moves to `order-events-dlq`, which is retained for 14 days. The worker never deletes a message it couldn't process, so invalid payloads, unknown event types and repeated failures all end up there rather than being dropped. Moving to the DLQ is deliberately **not** a business decision: it doesn't cancel the order or release stock, because a poison message says nothing about whether the customer should pay. If the order was never claimed, the reconciler cancels it at its reservation deadline and releases the stock; that is a timeout, not a verdict on the message. Transient payment failures use a short visibility delay, so they retry quickly and only reach the DLQ if they persist.
+
+**Reservation timeouts: a GSI, not a scan.** The reconciler only reads orders that are due, from a sparse index whose keys exist only while an order is live.
+- **Cost:** scanning Orders would grow with every order ever created; the index grows only with live orders, and it is keyed by deadline.
+- **Partition key:** it is a hashed shard (`R#0..R#3`), not `status`, so all live orders don't share one hot partition. This is the same pattern as the outbox index.
+- **Tradeoffs:** extra write cost on each transition, and an eventually consistent index. The second one is harmless because every decision re-reads the order and conditions the write on its current status and deadline.
+
+**Why `PAYMENT_PENDING`.** Without it, the reconciler can't tell "nobody picked this order up" from "a payment may be in flight".
+- **Before the charge:** the worker claims the order with a conditional write, refused after the reservation deadline. From then on the reservation timeout no longer applies, and only the provider's outcome decides.
+- **Exactly one winner:** the claim and the expiry cancellation condition on the same status, so exactly one of them wins, whatever the clocks say. Clock skew only changes which one.
+- **Cancelling a pending payment** requires a definitive decline or a provider-side void, never a missing record or an expired timer. Otherwise a slow but successful charge could follow a cancellation.
+
+**At-least-once and races in reconciliation.** Nothing here relies on exactly-once:
+- Each transition conditions on the current status, so of two racing writers one wins and the other writes nothing.
+- Stock is released only in the transaction that moves the order into `CANCELLED`.
+- `ORDER_CANCELLED` ids are derived from the orderId.
+- Payments reuse one key per order.
+
+So a redelivered message, a second reconciler pass, or the worker and reconciler acting at once all converge on one outcome. The 100-order race test checks exactly that.
 
 ---
 
 ## Roadmap
 
 - **Streams-based relay** (DynamoDB Streams → Lambda → SQS) to replace polling.
-- **Reconciliation job:**
+- **Reconciliation, remaining:**
   - resolve creation attempts logged with `reconcile: true`;
-  - act on dead-lettered events;
-  - cancel `INVENTORY_RESERVED` orders that never got paid.
+  - an operator tool for dead-lettered events (their orders are already released by the reservation timeout);
+  - alerts on `unresolved` and `investigate: true`.
+- **A consumer for `order-lifecycle-events`** (notifications, analytics).
 - **Fulfillment and shipping steps** of the saga, after `PAID`.
 - **Price snapshot** inside the creation transaction. Today, a price change between lookup and reservation is accepted.
 - **AWS deployment with IaC** (CDK or Terraform): tables, GSI, TTL, queues, DLQ, alarms on DLQ depth.
