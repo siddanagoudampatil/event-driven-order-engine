@@ -4,10 +4,11 @@ import { PutCommand } from '@aws-sdk/lib-dynamodb';
 import { afterAll, beforeAll, beforeEach, describe, expect, inject, it } from 'vitest';
 import { toEnvelope } from '#src/domain/events';
 import { InventoryContentionError } from '#src/errors';
-import { createLogger } from '#src/logger';
+import { createLogger, type Logger } from '#src/logger';
 import { DynamoPaymentAttemptStore } from '#src/payments/paymentAttemptStore';
 import { SimulatedPaymentGateway, type ChargeRequest, type PaymentGateway } from '#src/payments/paymentGateway';
 import { DynamoCandidateSource, Reconciler } from '#src/reconciler/reconciler';
+import type { ReconciliationWriter } from '#src/repositories/orderTransitions';
 import type { SagaRepository } from '#src/repositories/saga';
 import { OutboxRecordSchema, type OrderRecord } from '#src/types';
 import { backfillReservationDeadlines } from '#scripts/backfillReservationDeadlines';
@@ -478,5 +479,100 @@ describe.skipIf(!inject('localstackReachable'))('reservation timeouts and reconc
     expect(await reconciler(() => new Date()).runOnce()).toMatchObject({ expiredCancelled: 1 });
     expect(await record(orderId)).toMatchObject({ status: 'CANCELLED', cancelReason: 'RESERVATION_EXPIRED' });
     expect(await h.readInventory(p)).toMatchObject({ stock: 1, reserved: 0, available: 1 });
+  });
+
+  it('a full page of orders that keep failing does not block newer due orders in the same shard', async () => {
+    const p = pid('STUCKPAGE');
+    const FAILING = 30; // more than one page of 25
+    const NEWER = 4;
+    const total = FAILING + NEWER;
+    await h.putRawInventory({ productId: p, stock: total, reserved: total, available: 0, priceCents: 100, updatedAt: '2001-01-01T00:00:00.000Z' });
+    // Deadlines in 2001, so with the clock below only these orders are due, all in shard R#0,
+    // oldest first: every failing order sorts before every newer one.
+    const deadline = (n: number) => at('2001-01-01T00:00:00.000Z', n * 1_000).toISOString();
+    const put = async (n: number) => {
+      const orderId = randomUUID();
+      const createdAt = at(deadline(n), -2_000).toISOString();
+      await h.clients.doc.send(
+        new PutCommand({
+          TableName: h.ordersTable,
+          Item: {
+            orderId,
+            customerId: 'stuck-page',
+            items: [{ productId: p, quantity: 1, unitPriceCents: 100 }],
+            totalAmountCents: 100,
+            status: 'INVENTORY_RESERVED',
+            createdAt,
+            updatedAt: createdAt,
+            reservationExpiresAt: deadline(n),
+            reconcileShard: 'R#0',
+            reconcileAt: deadline(n),
+          },
+        }),
+      );
+      return orderId;
+    };
+    const failing = await Promise.all(Array.from({ length: FAILING }, (_, i) => put(i + 1)));
+    const newer = await Promise.all(Array.from({ length: NEWER }, (_, i) => put(100 + i)));
+    const failingSet = new Set<string>(failing);
+    const now = () => at('2001-01-01T01:00:00.000Z');
+    const shardR0 = (
+      writer: ReconciliationWriter = h.transitions,
+      options: { wait?: (ms: number) => Promise<void>; log?: Logger } = {},
+    ) =>
+      new Reconciler({
+        candidates: new DynamoCandidateSource(h.clients.doc, h.ordersTable),
+        orders: h.orders,
+        writer,
+        gateway: provider(),
+        shards: 1,
+        batchSize: 25,
+        recheckDelayMs: h.config.paymentAttemptWindowMs,
+        log: options.log ?? createLogger('silent'),
+        now,
+        ...(options.wait === undefined ? {} : { wait: options.wait }),
+      });
+
+    // Every write for the old orders fails; the newer ones go through the real transitions.
+    const flaky: ReconciliationWriter = {
+      cancelExpired: (order, nowIso) =>
+        failingSet.has(order.orderId)
+          ? Promise.reject(new Error('simulated: this order keeps failing'))
+          : h.transitions.cancelExpired(order, nowIso),
+      resolvePayment: h.transitions.resolvePayment.bind(h.transitions),
+      reschedule: h.transitions.reschedule.bind(h.transitions),
+    };
+    const ticks: Array<Record<string, unknown>> = [];
+    const events: string[] = [];
+    const log = createLogger('silent');
+    log.info = ((obj: Record<string, unknown>, msg?: string) => {
+      if (msg === 'reconcile tick') (events.push('pass'), ticks.push(obj));
+    }) as Logger['info'];
+    const rec = shardR0(flaky, {
+      log,
+      wait: async (ms) => {
+        events.push(`wait ${ms}`);
+        if (events.filter((e) => e.startsWith('wait')).length === 3) rec.stop();
+      },
+    });
+    await rec.run(250);
+
+    expect(events).toEqual(['pass', 'wait 250', 'pass', 'wait 250', 'pass', 'wait 250']);
+    // Pass 1: the oldest page, all failing. Pass 2: after it, the remaining failures and the newer
+    // orders. Pass 3: back to the oldest page.
+    expect(ticks.map((t) => [t['candidates'], t['errors'], t['expiredCancelled']])).toEqual([
+      [25, 25, 0],
+      [FAILING - 25 + NEWER, FAILING - 25, NEWER],
+      [25, 25, 0],
+    ]);
+    for (const id of newer) expect(await record(id)).toMatchObject({ status: 'CANCELLED', cancelReason: 'RESERVATION_EXPIRED' });
+    for (const id of failing) expect((await record(id)).status).toBe('INVENTORY_RESERVED');
+    expect(await h.readInventory(p)).toMatchObject({ stock: total, reserved: FAILING, available: NEWER });
+
+    // Once the failure clears, later passes cancel the rest; no live order is left for other tests.
+    const healthy = shardR0();
+    expect(await healthy.runOnce()).toMatchObject({ expiredCancelled: 25, errors: 0 });
+    expect(await healthy.runOnce()).toMatchObject({ expiredCancelled: FAILING - 25, errors: 0 });
+    expect(await h.readInventory(p)).toMatchObject({ stock: total, reserved: 0, available: total });
   });
 });
