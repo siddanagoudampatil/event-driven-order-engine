@@ -1,7 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createLogger } from '#src/logger';
 import type { PaymentLookup, PaymentRecoveryGateway, VoidResult } from '#src/payments/paymentGateway';
-import { Reconciler, type CandidateSource } from '#src/reconciler/reconciler';
+import { Reconciler, type CandidateCursor, type CandidateSource } from '#src/reconciler/reconciler';
 import type { PaymentResolution, ReconciliationWriter, TransitionResult } from '#src/repositories/orderTransitions';
 import type { OrderRecord } from '#src/types';
 
@@ -31,7 +31,7 @@ function setup(
 ) {
   const writes: Array<{ op: string; detail?: PaymentResolution | string }> = [];
   const voids: string[] = [];
-  const candidates: CandidateSource = { due: async (shard) => (shard === 'R#0' ? [ID] : []) };
+  const candidates: CandidateSource = { due: async (shard) => ({ orderIds: shard === 'R#0' ? [ID] : [] }) };
   const writer: ReconciliationWriter = {
     cancelExpired: async () => (writes.push({ op: 'cancelExpired' }), results.cancelExpired ?? 'applied'),
     resolvePayment: async (_o, resolution) => (writes.push({ op: 'resolvePayment', detail: resolution }), results.resolvePayment ?? 'applied'),
@@ -135,5 +135,150 @@ describe('Reconciler', () => {
     const f = setup(record({ status: 'CANCELLED' }));
     expect(await f.reconciler.runOnce()).toMatchObject({ skippedRace: 1 });
     expect(f.writes).toEqual([]);
+  });
+});
+
+/**
+ * One shard whose oldest due page is entirely orders that keep failing, with newer due orders
+ * behind it. The fake index behaves like the DynamoDB query: entries sorted by reconcileAt, a page
+ * of at most `limit`, and a cursor (the last key) whenever the page is full.
+ */
+describe('Reconciler progress past a page of failing orders', () => {
+  const BATCH = 25;
+  const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+  const FAILING = Array.from({ length: BATCH + 3 }, (_, i) => id(i + 1)); // more than one full page
+  const NEWER = Array.from({ length: 4 }, (_, i) => id(100 + i));
+  // reconcileAt rises with n, so every failing order sorts before every newer one.
+  const reconcileAt = (orderId: string) => new Date(Date.parse(PAST) + Number(orderId.slice(-12)) * 1_000).toISOString();
+
+  function shardFixture() {
+    const index = new Map<string, string>([...FAILING, ...NEWER].map((o) => [o, reconcileAt(o)]));
+    const queries: Array<{ cursor: CandidateCursor | undefined; orderIds: string[] }> = [];
+    const candidates: CandidateSource = {
+      due: async (shard, nowIso, limit, cursor) => {
+        const after = cursor === undefined ? '' : `${String(cursor['reconcileAt'])}|${String(cursor['orderId'])}`;
+        const page = [...index]
+          .filter(([, at]) => at <= nowIso)
+          .map(([orderId, at]) => ({ orderId, at, key: `${at}|${orderId}` }))
+          .sort((a, b) => a.key.localeCompare(b.key))
+          .filter((e) => shard === 'R#0' && e.key > after)
+          .slice(0, limit);
+        const orderIds = page.map((e) => e.orderId);
+        queries.push({ cursor, orderIds });
+        const last = page[page.length - 1];
+        return page.length === limit && last !== undefined
+          ? { orderIds, cursor: { reconcileShard: shard, reconcileAt: last.at, orderId: last.orderId } }
+          : { orderIds };
+      },
+    };
+    const attempts = new Map<string, number>();
+    const cancelled: string[] = [];
+    const writer: ReconciliationWriter = {
+      cancelExpired: async (order) => {
+        attempts.set(order.orderId, (attempts.get(order.orderId) ?? 0) + 1);
+        if (FAILING.includes(order.orderId)) throw new Error('simulated: this order keeps failing');
+        cancelled.push(order.orderId);
+        index.delete(order.orderId); // a terminal move removes the index keys
+        return 'applied';
+      },
+      resolvePayment: async () => 'applied',
+      reschedule: async () => 'applied',
+    };
+    const deps = {
+      candidates,
+      orders: {
+        getRecord: async (orderId: string) => record({ orderId, reservationExpiresAt: reconcileAt(orderId), reconcileAt: reconcileAt(orderId) }),
+      },
+      writer,
+      gateway: { lookup: async () => ({ status: 'not_found' as const }), voidAttempt: async () => ({ status: 'voided' as const }) },
+      shards: 1,
+      batchSize: BATCH,
+      recheckDelayMs: 60_000,
+      log: createLogger('silent'),
+      now: () => NOW,
+    };
+    return { deps, queries, attempts, cancelled };
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('newer orders are reconciled while the older full page keeps failing; failed orders are retried later', async () => {
+    const f = shardFixture();
+    const reconciler = new Reconciler(f.deps);
+
+    // Pass 1: the oldest full page; every order in it fails.
+    expect(await reconciler.runOnce()).toMatchObject({ candidates: BATCH, errors: BATCH, expiredCancelled: 0 });
+    expect(f.queries[0]).toEqual({ cursor: undefined, orderIds: FAILING.slice(0, BATCH) });
+
+    // Pass 2 resumes after that page instead of re-reading it: the rest of the failing orders, then the newer ones.
+    const m2 = await reconciler.runOnce();
+    expect(f.queries[1]?.cursor).toMatchObject({ orderId: FAILING[BATCH - 1] });
+    expect(f.queries[1]?.orderIds).toEqual([...FAILING.slice(BATCH), ...NEWER]);
+    expect(m2).toMatchObject({ errors: FAILING.length - BATCH, expiredCancelled: NEWER.length });
+    expect(f.cancelled.sort()).toEqual([...NEWER].sort());
+
+    // The shard ran out of due entries, so pass 3 starts from the oldest again and retries the failures.
+    expect(await reconciler.runOnce()).toMatchObject({ candidates: BATCH, errors: BATCH, expiredCancelled: 0 });
+    expect(f.queries[2]).toEqual({ cursor: undefined, orderIds: FAILING.slice(0, BATCH) });
+    for (const o of FAILING.slice(0, BATCH)) expect(f.attempts.get(o)).toBe(2);
+    for (const o of NEWER) expect(f.attempts.get(o)).toBe(1); // cancelled once, then out of the index
+  });
+
+  it('run() waits the interval after every pass, including a full page where every order failed', async () => {
+    const f = shardFixture();
+    const events: string[] = [];
+    let release: () => void = () => undefined;
+    let waiting: () => void = () => undefined;
+    let waitReached = new Promise<void>((r) => (waiting = r));
+    const reconciler = new Reconciler({
+      ...f.deps,
+      candidates: { due: async (...args) => (events.push('pass'), f.deps.candidates.due(...args)) },
+      wait: (ms) => {
+        events.push(`wait ${ms}`);
+        const gate = new Promise<void>((r) => (release = r));
+        waiting();
+        return gate;
+      },
+    });
+    const done = reconciler.run(5_000);
+    const settle = () => new Promise((r) => setImmediate(r));
+
+    for (let pass = 1; pass <= 3; pass++) {
+      await waitReached;
+      waitReached = new Promise<void>((r) => (waiting = r));
+      // While the wait is pending, no further pass starts, however long we let the event loop run.
+      for (let i = 0; i < 20; i++) await settle();
+      expect(events.filter((e) => e === 'pass')).toHaveLength(pass);
+      if (pass === 3) reconciler.stop();
+      release();
+    }
+    await done;
+    expect(events).toEqual(['pass', 'wait 5000', 'pass', 'wait 5000', 'pass', 'wait 5000']);
+    expect(f.cancelled.sort()).toEqual([...NEWER].sort());
+  });
+
+  it('the default wait holds the next pass for the full interval and still ends early on stop()', async () => {
+    vi.useFakeTimers({ now: NOW });
+    const f = shardFixture();
+    const passes = () => f.queries.length;
+    const reconciler = new Reconciler(f.deps);
+    const done = reconciler.run(1_000);
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(passes()).toBe(1); // the full page of failures did not trigger an immediate pass
+    await vi.advanceTimersByTimeAsync(999);
+    expect(passes()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(passes()).toBe(2);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(passes()).toBe(3);
+
+    // Graceful shutdown: stop() during the wait ends run() within one 100 ms slice, with no extra pass.
+    reconciler.stop();
+    await vi.advanceTimersByTimeAsync(100);
+    await done;
+    expect(passes()).toBe(3);
   });
 });

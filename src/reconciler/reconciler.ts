@@ -38,9 +38,18 @@ export interface ReconcileMetrics {
 
 type Bucket = Exclude<keyof ReconcileMetrics, 'candidates' | 'durationMs'>;
 
+/** Where the next page of a shard starts: the index's LastEvaluatedKey. Opaque to the reconciler. */
+export type CandidateCursor = Record<string, unknown>;
+
+/** One page of due candidates. `cursor` is absent when the shard has no more due entries. */
+export interface CandidatePage {
+  orderIds: string[];
+  cursor?: CandidateCursor;
+}
+
 /** Orders due for a look, from the sparse ReconcileByDeadline index (eventually consistent). */
 export interface CandidateSource {
-  due(shard: string, nowIso: string, limit: number): Promise<string[]>;
+  due(shard: string, nowIso: string, limit: number, cursor?: CandidateCursor): Promise<CandidatePage>;
 }
 
 export class DynamoCandidateSource implements CandidateSource {
@@ -49,7 +58,7 @@ export class DynamoCandidateSource implements CandidateSource {
     private readonly ordersTable: string,
   ) {}
 
-  async due(shard: string, nowIso: string, limit: number): Promise<string[]> {
+  async due(shard: string, nowIso: string, limit: number, cursor?: CandidateCursor): Promise<CandidatePage> {
     const out = await this.doc.send(
       new QueryCommand({
         TableName: this.ordersTable,
@@ -57,9 +66,11 @@ export class DynamoCandidateSource implements CandidateSource {
         KeyConditionExpression: 'reconcileShard = :s AND reconcileAt <= :now',
         ExpressionAttributeValues: { ':s': shard, ':now': nowIso },
         Limit: limit,
+        ...(cursor === undefined ? {} : { ExclusiveStartKey: cursor }),
       }),
     );
-    return (out.Items ?? []).map((i) => String(i['orderId']));
+    const orderIds = (out.Items ?? []).map((i) => String(i['orderId']));
+    return out.LastEvaluatedKey === undefined ? { orderIds } : { orderIds, cursor: out.LastEvaluatedKey };
   }
 }
 
@@ -77,6 +88,11 @@ export interface ReconcilerDeps {
   readonly now?: () => Date;
   /** Candidates processed at once. */
   readonly concurrency?: number;
+  /**
+   * The wait between passes. Defaults to a sleep that ends early on stop(). Tests inject one to
+   * observe that every pass is followed by a wait.
+   */
+  readonly wait?: (ms: number) => Promise<void>;
 }
 
 /**
@@ -100,16 +116,25 @@ export interface ReconcilerDeps {
 export class Reconciler {
   private stopping = false;
   private readonly now: () => Date;
+  private readonly wait: (ms: number) => Promise<void>;
+  /**
+   * Per shard, where the next pass resumes. Each pass reads one page per shard and moves past it
+   * whatever happened to its orders, so a page of orders that keep failing cannot hide newer due
+   * orders behind it. When a shard runs out of due entries its cursor is dropped and the next pass
+   * starts from the oldest again, which is when failed orders are retried.
+   */
+  private readonly cursors = new Map<string, CandidateCursor>();
 
   constructor(private readonly deps: ReconcilerDeps) {
     this.now = deps.now ?? (() => new Date());
+    this.wait = deps.wait ?? ((ms) => this.idle(ms));
   }
 
   stop(): void {
     this.stopping = true;
   }
 
-  /** One pass: up to batchSize due candidates per shard. */
+  /** One pass: one page of up to batchSize due candidates per shard, resuming where the last pass stopped. */
   async runOnce(): Promise<ReconcileMetrics> {
     const started = Date.now();
     const nowIso = this.now().toISOString();
@@ -127,7 +152,10 @@ export class Reconciler {
     };
     const ids: string[] = [];
     for (const shard of allReconcileShards(this.deps.shards)) {
-      ids.push(...(await this.deps.candidates.due(shard, nowIso, this.deps.batchSize)));
+      const page = await this.deps.candidates.due(shard, nowIso, this.deps.batchSize, this.cursors.get(shard));
+      if (page.cursor === undefined) this.cursors.delete(shard);
+      else this.cursors.set(shard, page.cursor);
+      ids.push(...page.orderIds);
     }
     metrics.candidates = ids.length;
     let next = 0;
@@ -142,18 +170,22 @@ export class Reconciler {
     return metrics;
   }
 
-  /** Runs passes until stop(). Sleeps `intervalMs` unless a pass filled a whole batch. */
+  /**
+   * Runs passes until stop(), waiting `intervalMs` after every pass: after a full page, an empty
+   * one, a pass where every order failed, and a pass that threw. The wait bounds the load a backlog
+   * or a run of failures can put on the tables and the provider; a backlog drains at up to
+   * batchSize × shards orders per interval.
+   */
   async run(intervalMs: number): Promise<void> {
     while (!this.stopping) {
-      let full = false;
       try {
         const m = await this.runOnce();
         this.deps.log.info(m, 'reconcile tick');
-        full = m.candidates >= this.deps.batchSize * this.deps.shards;
       } catch (err) {
         this.deps.log.error({ err }, 'reconcile pass failed; retrying after the interval');
       }
-      if (!full) await this.idle(intervalMs);
+      if (this.stopping) break;
+      await this.wait(intervalMs);
     }
     this.deps.log.info('reconciler stopped');
   }
