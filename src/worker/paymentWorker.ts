@@ -338,7 +338,7 @@ export class PaymentWorker {
         new DeleteMessageCommand({ QueueUrl: this.deps.queueUrl, ReceiptHandle: message.ReceiptHandle }),
       );
     } catch (err) {
-      // The outcome is committed; a redelivery is recognized as a duplicate.
+      // If deletion fails, SQS can redeliver the message.
       log.warn({ err }, 'delete failed; the message will be redelivered and deduplicated');
     }
   }
