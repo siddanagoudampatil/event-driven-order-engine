@@ -1,3 +1,8 @@
+/**
+ * Order creation: idempotent replay, pricing and the single creation transaction, including
+ * recovery from unknown outcomes.
+ */
+
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { orderCreatedOutboxRecord, reconcileShardFor } from '#src/domain/events';
@@ -27,6 +32,7 @@ import type { OrderCreationAttempt, OrderCreationWriter } from '#src/repositorie
 import type { OrdersRepository } from '#src/repositories/orders';
 import type { CreateOrderInput, IdempotencyRecord, Order, OrderCreationFields } from '#src/types';
 
+/** The repositories, settings and test hooks OrderService is built from. */
 export interface OrderServiceDeps {
   readonly inventory: InventoryRepository;
   readonly orders: OrdersRepository;
@@ -42,6 +48,7 @@ export interface OrderServiceDeps {
   readonly now?: () => Date;
 }
 
+/** Per-request inputs to createOrder that are not part of the order body. */
 export interface CreateOrderContext {
   readonly log: Logger;
   /** Raw Idempotency-Key header value (already format-validated). Never logged or stored. */
@@ -56,11 +63,13 @@ export interface CreateOrderResult {
   readonly outcome: 'created' | 'replayed';
 }
 
+/** The hashed Idempotency-Key and the canonical hash of the request body it was sent with. */
 interface KeyContext {
   readonly keyHash: string;
   readonly requestHash: string;
 }
 
+/** The fields fixed at creation, used to recognize this attempt's order in a later consistent read. */
 const creationFields = (o: Order): OrderCreationFields => ({
   orderId: o.orderId,
   customerId: o.customerId,
@@ -87,6 +96,10 @@ export class OrderService {
     this.now = deps.now ?? (() => new Date());
   }
 
+  /**
+   * Creates the order, or replays the order an active Idempotency-Key already points to.
+   * Losing a keyed race, or an unknown write outcome, is resolved by reading what actually committed.
+   */
   async createOrder(input: CreateOrderInput, ctx: CreateOrderContext): Promise<CreateOrderResult> {
     const lines = aggregateLines(input.items);
     assertWithinTransactionLimit(lines);
@@ -206,6 +219,7 @@ export class OrderService {
     return { order, outcome: 'replayed' };
   }
 
+  /** Answers a request that lost the race for its key, from the winning request's record. */
   private async resolveKeyWinner(
     key: KeyContext,
     nowEpochSeconds: number,

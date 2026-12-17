@@ -1,3 +1,8 @@
+/**
+ * The Express HTTP layer: request validation, the order routes and the mapping from errors to
+ * responses.
+ */
+
 import { randomUUID } from 'node:crypto';
 import express, { type ErrorRequestHandler, type Express, type RequestHandler } from 'express';
 import { z } from 'zod';
@@ -19,6 +24,7 @@ import { OrderService } from './services/orderService';
 import { boundIssues } from './validation';
 import { CreateOrderInputSchema } from './types';
 
+// Per-request values that the request-context middleware stores on `res.locals`.
 declare global {
   namespace Express {
     interface Locals {
@@ -29,6 +35,7 @@ declare global {
   }
 }
 
+/** The repositories, settings and test hooks the app is built from. */
 export interface AppDeps {
   readonly inventory: InventoryRepository;
   readonly orders: OrdersRepository;
@@ -57,6 +64,7 @@ export function createApp(deps: AppDeps): Express {
   app.use(requestContext(deps.logger));
   app.use(express.json({ limit: '100kb' }));
 
+  // POST /orders: validates the Idempotency-Key and body, then creates the order or replays an earlier one.
   app.post('/orders', async (req, res, next) => {
     const idempotencyKey = req.get('idempotency-key');
     if (idempotencyKey !== undefined && !IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)) {
@@ -92,6 +100,7 @@ export function createApp(deps: AppDeps): Express {
     }
   });
 
+  // GET /orders/:id: a strongly consistent read; ids that are not UUIDs get the same 404 as unknown ones.
   app.get('/orders/:id', async (req, res, next) => {
     const id = OrderIdParamSchema.safeParse(req.params.id);
     if (!id.success) {
@@ -115,6 +124,10 @@ export function createApp(deps: AppDeps): Express {
   return app;
 }
 
+/**
+ * Middleware that gives each request an id (a safe incoming X-Request-Id, or a new UUID) and a
+ * child logger, and logs one line with status and duration when the response finishes.
+ */
 function requestContext(logger: Logger): RequestHandler {
   return (req, res, next) => {
     const incoming = req.get('x-request-id');
@@ -139,6 +152,7 @@ function requestContext(logger: Logger): RequestHandler {
   };
 }
 
+/** Whether `err` came from express.json(), which marks its errors with `type` and `status`. */
 function isBodyParserError(err: unknown): err is { type: string; status: number } {
   return (
     typeof err === 'object' &&

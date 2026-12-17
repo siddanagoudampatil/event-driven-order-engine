@@ -1,3 +1,8 @@
+/**
+ * Unit tests that the payment worker claims an order before charging, and how it handles a refused
+ * or lost claim.
+ */
+
 import type { Message, SQSClient } from '@aws-sdk/client-sqs';
 import { DeleteMessageCommand } from '@aws-sdk/client-sqs';
 import { describe, expect, it, vi } from 'vitest';
@@ -38,12 +43,14 @@ function setup(statuses: OrderStatus[], claims: Partial<PaymentClaimRepository> 
     settings: { waitTimeSeconds: 0, maxMessages: 10, visibilityTimeoutSeconds: 30, retryDelaySeconds: 3, maxProcessingSeconds: 60 },
     log: createLogger('silent'),
   });
+  /** An SQS message carrying `body`, with the given receive count. */
   const message = (body: unknown = created, receiveCount = 1): Message => ({
     MessageId: 'm',
     ReceiptHandle: 'rh',
     Body: JSON.stringify(body),
     Attributes: { ApproximateReceiveCount: String(receiveCount) },
   });
+  /** How many DeleteMessage calls the worker made. */
   const deletes = () => sent.filter((c) => c instanceof DeleteMessageCommand).length;
   return { worker, gateway, applied, claim, cancelExpired, message, deletes };
 }

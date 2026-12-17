@@ -1,3 +1,5 @@
+/** Runs DynamoDB transactions with an explicit retry policy and classifies how they failed. */
+
 import { TransactWriteCommand, type DynamoDBDocumentClient, type TransactWriteCommandInput } from '@aws-sdk/lib-dynamodb';
 import type { TxRetryPolicy } from '#src/config';
 import {
@@ -41,6 +43,7 @@ const RETRYABLE_ERRORS = new Set([
   'RequestLimitExceeded',
 ]);
 
+/** How a cancelled transaction should be handled: retried, or surfaced as a definitive cancellation. */
 export type TransactionFailure =
   | { readonly kind: 'retryable'; readonly reason: string }
   | { readonly kind: 'cancelled'; readonly error: TransactionCancelledError };
@@ -69,6 +72,7 @@ export function backoffDelayMs(attempt: number, policy: TxRetryPolicy, random: (
   return Math.floor(random() * ceiling);
 }
 
+/** Retry policy, error context and test hooks for one executeTransaction call. */
 export interface ExecuteOptions {
   readonly operation: WriteOperation;
   /** For error context only (e.g. product ids). */

@@ -1,3 +1,5 @@
+# CI: on Node 20.19.0 and 24.x, installs, audits, typechecks and builds, then runs the unit and integration tests against an isolated LocalStack and fails if any test was skipped.
+
 name: CI
 
 on:

@@ -1,3 +1,8 @@
+/**
+ * The payment worker: consumes ORDER_CREATED events from SQS and runs the payment step of the
+ * order saga.
+ */
+
 import {
   ChangeMessageVisibilityCommand,
   DeleteMessageCommand,
@@ -41,7 +46,9 @@ export type MessageOutcome =
   | 'invalid' // keep: unparseable or unknown event type -> DLQ via redrive
   | 'failed'; // keep: unresolved error or unknown outcome -> redelivered
 
+/** Outcomes whose message is deleted from the queue. */
 const ACK: ReadonlySet<MessageOutcome> = new Set(['paid', 'cancelled', 'duplicate', 'stale', 'expired', 'ignored']);
+/** A permissive parse of an invalid message, used only to pick ids out of it for the log line. */
 const LooseEnvelope = z.object({ eventId: z.unknown(), eventType: z.unknown(), orderId: z.unknown() }).partial();
 
 /** Max length of any value copied from an invalid message into a log line. */
@@ -51,6 +58,7 @@ const MAX_LOGGED_VALUE_CHARS = 100;
 const loggable = (value: unknown): string | undefined =>
   typeof value === 'string' && value.length <= MAX_LOGGED_VALUE_CHARS ? value : undefined;
 
+/** A validated event, or the reason the message body was rejected. */
 export type ParsedMessage =
   | { readonly ok: true; readonly event: OrderEventEnvelope }
   | { readonly ok: false; readonly reason: string; readonly eventId?: string; readonly orderId?: string };
@@ -80,6 +88,7 @@ export function parseMessageBody(body: string | undefined): ParsedMessage {
   return { ok: false, reason: `invalid envelope: ${describeIssues(parsed.error.issues)}`, ...ids };
 }
 
+/** The queue, repositories, provider and settings a PaymentWorker is built from. */
 export interface PaymentWorkerDeps {
   readonly sqs: SQSClient;
   readonly queueUrl: string;
@@ -108,11 +117,18 @@ export class PaymentWorker {
 
   constructor(private readonly deps: PaymentWorkerDeps) {}
 
+  /**
+   * Asks run() to stop once the current receive and its batch finish, so shutdown never leaves a
+   * message between its charge and its outcome write.
+   */
   stop(): void {
     this.stopping = true;
   }
 
-  /** Long-polls until stop(); the in-flight receive and its batch complete before returning. */
+  /**
+   * Long-polls until stop(); the in-flight receive and its batch complete before returning.
+   * A failed receive is logged and retried after 1 s.
+   */
   async run(): Promise<void> {
     while (!this.stopping) {
       try {
@@ -125,7 +141,10 @@ export class PaymentWorker {
     this.deps.log.info('worker stopped');
   }
 
-  /** One receive + processing of the received batch. Returns the outcome per message. */
+  /**
+   * One receive + processing of the received batch. Returns the outcome per message.
+   * Messages are handled concurrently, and each is deleted only after its own outcome is committed.
+   */
   async pollOnce(waitTimeSeconds = this.deps.settings.waitTimeSeconds): Promise<MessageOutcome[]> {
     const out = await this.deps.sqs.send(
       new ReceiveMessageCommand({
@@ -139,6 +158,10 @@ export class PaymentWorker {
     return Promise.all((out.Messages ?? []).map((m) => this.handleWithHeartbeat(m)));
   }
 
+  /**
+   * Handles one message while extending its visibility timeout, up to maxProcessingSeconds, so
+   * SQS does not hand it to another worker mid-charge but does release a stuck one.
+   */
   private async handleWithHeartbeat(message: Message): Promise<MessageOutcome> {
     const { visibilityTimeoutSeconds, maxProcessingSeconds } = this.deps.settings;
     const started = Date.now();
@@ -158,6 +181,10 @@ export class PaymentWorker {
     }
   }
 
+  /**
+   * Handles one message and settles it on the queue: deletes it for an ack outcome, shortens its
+   * visibility for a retry, and otherwise leaves it for redelivery and, eventually, the DLQ.
+   */
   async handle(message: Message): Promise<MessageOutcome> {
     const receiveCount = Number(message.Attributes?.ApproximateReceiveCount ?? '1');
     const parsed = parseMessageBody(message.Body);
@@ -184,6 +211,10 @@ export class PaymentWorker {
     return outcome;
   }
 
+  /**
+   * Runs the saga step for one event: dedupe, claim, charge, then record the outcome atomically.
+   * The returned outcome is 'paid' or 'cancelled' only once that outcome is committed.
+   */
   private async process(envelope: OrderEventEnvelope, receiveCount: number, log: Logger): Promise<MessageOutcome> {
     // ORDER_CANCELLED is published to order-lifecycle-events; one that reaches this queue (e.g. from
     // an older relay during a rollout) is valid but not ours: acknowledge it, never dead-letter it.
@@ -262,7 +293,8 @@ export class PaymentWorker {
 
   /**
    * Returns the order once it is PAYMENT_PENDING (claimed now, or claimed by an earlier delivery),
-   * or the outcome to report when there is nothing to charge.
+   * or the outcome to report when there is nothing to charge. It never returns an order that is not
+   * PAYMENT_PENDING, and never claims one past its reservation deadline: it cancels that one instead.
    */
   private async claimOrResume(orderId: string, log: Logger): Promise<Order | MessageOutcome> {
     // Each pass either returns or observes a status change; three passes cover
@@ -294,10 +326,12 @@ export class PaymentWorker {
     return 'failed';
   }
 
+  /** The current time as an ISO string, from the injected clock if there is one. */
   private isoNow(): string {
     return (this.deps.now?.() ?? new Date()).toISOString();
   }
 
+  /** Acknowledge the message after the outcome commits or when the event is safe to ignore. */
   private async ack(message: Message, log: Logger): Promise<void> {
     try {
       await this.deps.sqs.send(
@@ -309,6 +343,7 @@ export class PaymentWorker {
     }
   }
 
+  /** Sets how long until SQS may deliver the message again: a heartbeat extension or a retry delay. */
   private changeVisibility(message: Message, seconds: number) {
     return this.deps.sqs.send(
       new ChangeMessageVisibilityCommand({

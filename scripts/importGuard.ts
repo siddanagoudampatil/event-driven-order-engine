@@ -31,6 +31,7 @@ const MODULE_CALLS = new Set([
   'vi.importMock',
 ]);
 
+/** One forbidden import: where it is, what it imports and which rule it breaks. */
 export interface Violation {
   readonly file: string;
   readonly line: number;
@@ -50,18 +51,22 @@ export const ALLOWED_PARENT_RELATIVE: Readonly<Record<string, readonly string[]>
   'test/integration/globalSetup.ts': ['../../src/config'],
 };
 
+/** Whether a specifier climbs out of its folder ('..' or '../...'). */
 export const isParentRelative = (specifier: string): boolean => specifier === '..' || specifier.startsWith('../');
+/** Whether a specifier uses the #test/* or #scripts/* alias, which only exist in source checkouts. */
 const isSourceOnlyAlias = (specifier: string): boolean => /^#(?:test|scripts)(?:\/|$)/.test(specifier);
 
 /** Every module specifier in one file, with its 1-based line. */
 export function moduleSpecifiers(fileName: string, text: string): { specifier: string; line: number }[] {
   const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true);
   const found: { specifier: string; line: number }[] = [];
+  /** Records a string-literal specifier with its line. */
   const add = (node: ts.Node | undefined) => {
     if (node !== undefined && ts.isStringLiteralLike(node)) {
       found.push({ specifier: node.text, line: source.getLineAndCharacterOfPosition(node.getStart()).line + 1 });
     }
   };
+  /** Walks the syntax tree and records the specifier of every import form the guard checks. */
   const visit = (node: ts.Node): void => {
     if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
       add(node.moduleSpecifier);
@@ -81,6 +86,7 @@ export function moduleSpecifiers(fileName: string, text: string): { specifier: s
   return found;
 }
 
+/** Every source file under `dir`, recursively, excluding declaration files. */
 function listFiles(dir: string): string[] {
   return readdirSync(dir, { recursive: true, withFileTypes: true })
     .filter((e) => e.isFile() && SOURCE_EXTENSIONS.test(e.name) && !e.name.endsWith('.d.ts'))
@@ -135,6 +141,7 @@ function checkExemptChains(root: string): Violation[] {
   return violations;
 }
 
+/** `file` relative to `root`, with forward slashes on every platform. */
 const toRepoPath = (root: string, file: string): string => relative(root, file).split('\\').join('/');
 
 /** All violations under the checked directories of `root`. */
@@ -149,6 +156,7 @@ export function findImportViolations(root: string): Violation[] {
   return [...violations, ...checkExemptChains(root)];
 }
 
+/** The error report printed when the guard fails: one line per violation, with the rule it breaks. */
 export function formatViolations(violations: readonly Violation[]): string {
   const why: Record<Violation['rule'], string> = {
     'parent-relative': "parent-relative; use #src/*, #test/* or #scripts/*",

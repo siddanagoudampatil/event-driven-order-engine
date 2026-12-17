@@ -1,3 +1,8 @@
+/**
+ * Entry point for the HTTP API: wires the DynamoDB repositories into the Express app and starts
+ * listening.
+ */
+
 import { createApp } from './app';
 import { createDynamoClients } from './aws/clients';
 import { loadConfig } from './config';
@@ -52,6 +57,10 @@ const server = app.listen(config.port, () => {
   );
 });
 
+/**
+ * Stops accepting connections, closes the AWS clients and exits once in-flight requests finish.
+ * A 10 s timer forces exit if a connection never closes.
+ */
 function shutdown(signal: string): void {
   logger.info({ signal }, 'shutting down');
   server.close(() => {

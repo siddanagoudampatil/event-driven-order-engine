@@ -1,3 +1,8 @@
+/**
+ * Unit tests for OrderService.createOrder: the single creation attempt, unknown-outcome recovery
+ * and Idempotency-Key handling.
+ */
+
 import { describe, expect, it, vi } from 'vitest';
 import {
   AmbiguousWriteError,
@@ -28,6 +33,7 @@ const TTL = 86_400;
 const KEY = 'client-key-0001';
 const log = createLogger('silent');
 
+/** An OrderService over vi.fn() fakes, with deterministic ids and a fixed clock. */
 function setup() {
   let n = 0;
   const ids = [ORDER_ID, '33333333-3333-4333-8333-333333333333', '44444444-4444-4444-8444-444444444444'];
@@ -78,6 +84,10 @@ const expectedOrder: Order = {
   createdAt: NOW.toISOString(),
   updatedAt: NOW.toISOString(),
 };
+/**
+ * An idempotency record held by another order, active for 10 s past the fixed clock; `over`
+ * replaces fields.
+ */
 const activeRecord = (over: Partial<IdempotencyRecord> = {}): IdempotencyRecord => ({
   keyHash: hashIdempotencyKey(KEY),
   requestHash: canonicalRequestHash(input),
@@ -87,7 +97,9 @@ const activeRecord = (over: Partial<IdempotencyRecord> = {}): IdempotencyRecord 
   expiresAtEpochSeconds: NOW_S + 10,
   ...over,
 });
+/** The creation attempt passed on the `call`-th writer call. */
 const attemptOf = (f: Fakes, call = 0) => f.writer.create.mock.calls[call]?.[0] as OrderCreationAttempt;
+/** Runs createOrder (keyed when `key` is given) and returns the error it throws. */
 const failure = (f: Fakes, key?: string) =>
   f.service.createOrder(input, { log, ...(key !== undefined ? { idempotencyKey: key } : {}) }).catch((e: unknown) => e);
 

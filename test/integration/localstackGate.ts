@@ -6,6 +6,7 @@
  * error instead: a skipped suite must never look like a passing one.
  */
 
+/** Run the integration suite, or skip it with a warning to print. */
 export type IntegrationGate = { run: true } | { run: false; warning: string };
 
 /** Parses REQUIRE_LOCALSTACK. Unknown values are rejected so a typo cannot silently disable it. */
@@ -16,6 +17,7 @@ export function parseRequireLocalstack(value: string | undefined): boolean {
   throw new Error(`REQUIRE_LOCALSTACK must be 1/true or 0/false (or unset); got ${JSON.stringify(value)}.`);
 }
 
+/** Runs when LocalStack answered; otherwise skips with a warning, or throws if REQUIRE_LOCALSTACK is set. */
 export function decideIntegrationRun(options: {
   endpoint: string;
   reachable: boolean;

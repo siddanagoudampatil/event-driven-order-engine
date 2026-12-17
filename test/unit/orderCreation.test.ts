@@ -1,3 +1,8 @@
+/**
+ * Unit tests for the order-creation transaction: its shape, its retry loop and how cancellations
+ * become domain errors.
+ */
+
 import { TransactionCanceledException, type CancellationReason } from '@aws-sdk/client-dynamodb';
 import { TransactWriteCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { describe, expect, it } from 'vitest';
@@ -25,6 +30,7 @@ const NOW = '2026-01-01T00:00:00.000Z';
 const TABLES = { inventory: 'Inventory', orders: 'Orders', outbox: 'Outbox', idempotency: 'IdempotencyKeys' };
 const POLICY = { maxAttempts: 4, baseDelayMs: 10, maxDelayMs: 100 };
 
+/** A creation attempt with `productCount` products, with or without an idempotency record. */
 function attempt(productCount = 2, keyed = true): OrderCreationAttempt {
   const lines = Array.from({ length: productCount }, (_, i) => ({ productId: `P${i}`, quantity: i + 1 }));
   const order: Order = {
@@ -103,6 +109,7 @@ describe('buildOrderCreationTransaction', () => {
 });
 
 describe('classifyCancellation', () => {
+  /** A TransactionCanceledException-like error with one reason per code. */
   const err = (codes: string[]) => ({ CancellationReasons: codes.map((Code) => ({ Code })) });
   it.each([
     [['None', 'TransactionConflict', 'None'], 'retryable'],
@@ -129,10 +136,13 @@ describe('backoffDelayMs (full jitter)', () => {
 });
 
 describe('DynamoOrderCreationWriter: retries and cancellation mapping', () => {
+  /** A TransactionCanceledException with the given per-action reasons. */
   const cancelled = (reasons: CancellationReason[]) =>
     new TransactionCanceledException({ message: 'cancelled', $metadata: {}, CancellationReasons: reasons });
   const none = { Code: 'None' };
+  /** A ConditionalCheckFailed reason, optionally with the item image DynamoDB returns. */
   const ccf = (Item?: CancellationReason['Item']) => ({ Code: 'ConditionalCheckFailed', ...(Item ? { Item } : {}) });
+  /** A raw (marshalled) inventory item image with the given `available` count. */
   const image = (available: number) => ({
     productId: { S: 'P1' },
     available: { N: String(available) },
@@ -140,6 +150,10 @@ describe('DynamoOrderCreationWriter: retries and cancellation mapping', () => {
     stock: { N: String(available) },
   });
 
+  /**
+   * A writer whose fake client throws each queued error in turn and otherwise succeeds; `raw`
+   * answers the diagnostic read.
+   */
   function setup(responses: Array<unknown>, raw?: Record<string, unknown>) {
     const sent: TransactWriteCommand[] = [];
     const sleeps: number[] = [];
@@ -157,7 +171,10 @@ describe('DynamoOrderCreationWriter: retries and cancellation mapping', () => {
     });
     return { writer, sent, sleeps };
   }
-  // keyed attempt with 2 products: [P0, P1, order, outbox, idempotency]
+  /**
+   * Five reasons, all None except `reason` at index `at`; for the keyed 2-product attempt: [P0, P1,
+   * order, outbox, idempotency].
+   */
   const reasons = (at: number, reason: CancellationReason) => [none, none, none, none, none].map((r, i) => (i === at ? reason : r));
 
   it('retries a TransactionConflict with the identical input (same token, same items), then succeeds', async () => {
@@ -179,6 +196,7 @@ describe('DynamoOrderCreationWriter: retries and cancellation mapping', () => {
   );
 
   it('an exhausted retry budget is contention (503), never insufficient stock', async () => {
+    /** A cancellation whose only reason is a TransactionConflict on the first product. */
     const conflict = () => cancelled(reasons(0, { Code: 'TransactionConflict' }));
     const { writer, sent } = setup([conflict(), conflict(), conflict(), conflict()]);
     const err = await writer.create(attempt()).catch((e: unknown) => e);

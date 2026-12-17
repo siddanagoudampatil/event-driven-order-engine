@@ -21,7 +21,10 @@ import { Harness, postOrder } from './harness';
  * The worker and reconciler use separate provider instances over the same DynamoDB attempt table,
  * as the two processes do.
  */
+
+/** A product id unique to this run. */
 const pid = (name: string) => `${name}-${randomUUID().slice(0, 8)}`;
+/** The Date `deltaMs` after `iso`. */
 const at = (iso: string, deltaMs = 0) => new Date(new Date(iso).getTime() + deltaMs);
 
 /** A gate a test opens: `wait` records that it was reached, then blocks until `open`. */
@@ -43,6 +46,7 @@ function barrier() {
 describe.skipIf(!inject('localstackReachable'))('reservation timeouts and reconciliation (LocalStack)', () => {
   const h = new Harness('recon', { RESERVATION_TIMEOUT_MS: '2000' });
   let base: string;
+  /** The payment attempt store over this harness's PaymentAttempts table. */
   const store = () => new DynamoPaymentAttemptStore(h.clients.doc, h.paymentAttemptsTable);
   /** A provider over the shared attempt table, with its own clock. */
   const provider = (options: { now?: () => Date; beforeFinalize?: (r: ChargeRequest) => Promise<void> } = {}) =>
@@ -51,6 +55,10 @@ describe.skipIf(!inject('localstackReachable'))('reservation timeouts and reconc
       attemptWindowMs: h.config.paymentAttemptWindowMs,
       ...options,
     });
+  /**
+   * A Reconciler over this harness's ReconcileByDeadline index and transitions, with its own clock
+   * and provider.
+   */
   const reconciler = (now: () => Date, gateway = provider()) =>
     new Reconciler({
       candidates: new DynamoCandidateSource(h.clients.doc, h.ordersTable),
@@ -63,11 +71,13 @@ describe.skipIf(!inject('localstackReachable'))('reservation timeouts and reconc
       log: createLogger('silent'),
       now,
     });
+  /** Strongly consistent read of the stored order, reconciliation fields included. */
   const record = async (orderId: string): Promise<OrderRecord> => {
     const r = await h.orders.getRecord(orderId, { consistent: true });
     if (r === undefined) throw new Error(`order ${orderId} missing`);
     return r;
   };
+  /** The ORDER_CREATED envelope for an order, as the relay would publish it. */
   const envelopeFor = async (orderId: string) => {
     const r = (await h.scanAll(h.tables.outbox)).find((o) => o['orderId'] === orderId && o['eventType'] === 'ORDER_CREATED');
     return JSON.stringify(toEnvelope(OutboxRecordSchema.parse(r)));
@@ -79,8 +89,10 @@ describe.skipIf(!inject('localstackReachable'))('reservation timeouts and reconc
     Body: body,
     Attributes: { ApproximateReceiveCount: String(receiveCount) },
   });
+  /** The ORDER_CANCELLED outbox records for one order. */
   const cancelledEvents = async (orderId: string) =>
     (await h.scanAll(h.tables.outbox)).filter((r) => r['orderId'] === orderId && r['eventType'] === 'ORDER_CANCELLED');
+  /** Creates an order through the API, asserts 201 and returns its id. */
   const create = async (productId: string, customerId = 'cust', quantity = 1) => {
     const res = await postOrder(base, { customerId, items: [{ productId, quantity }] });
     expect(res.status).toBe(201);
@@ -431,6 +443,7 @@ describe.skipIf(!inject('localstackReachable'))('reservation timeouts and reconc
     expect(attempts.filter((a) => a['state'] === 'IN_FLIGHT')).toHaveLength(0);
 
     // Running the reconciler again over the same data changes nothing.
+    /** Every order, the product's counters and the outbox size, to compare before and after more passes. */
     const snapshot = async () => ({
       orders: (await Promise.all(ids.map(record))).map((o) => JSON.stringify(o)).sort(),
       inventory: await h.readInventory(p),
@@ -487,9 +500,12 @@ describe.skipIf(!inject('localstackReachable'))('reservation timeouts and reconc
     const NEWER = 4;
     const total = FAILING + NEWER;
     await h.putRawInventory({ productId: p, stock: total, reserved: total, available: 0, priceCents: 100, updatedAt: '2001-01-01T00:00:00.000Z' });
-    // Deadlines in 2001, so with the clock below only these orders are due, all in shard R#0,
-    // oldest first: every failing order sorts before every newer one.
+    /**
+     * Order `n`'s deadline, `n` seconds into 2001. With the clock below only these orders are due, all
+     * in shard R#0, oldest first: every failing order sorts before every newer one.
+     */
     const deadline = (n: number) => at('2001-01-01T00:00:00.000Z', n * 1_000).toISOString();
+    /** Writes order `n` directly as an INVENTORY_RESERVED order in shard R#0, due at deadline(n). */
     const put = async (n: number) => {
       const orderId = randomUUID();
       const createdAt = at(deadline(n), -2_000).toISOString();
@@ -515,7 +531,9 @@ describe.skipIf(!inject('localstackReachable'))('reservation timeouts and reconc
     const failing = await Promise.all(Array.from({ length: FAILING }, (_, i) => put(i + 1)));
     const newer = await Promise.all(Array.from({ length: NEWER }, (_, i) => put(100 + i)));
     const failingSet = new Set<string>(failing);
+    /** The reconciler's clock: after every deadline above. */
     const now = () => at('2001-01-01T01:00:00.000Z');
+    /** A Reconciler over shard R#0 only, 25 candidates per pass, with an optional writer, wait and logger. */
     const shardR0 = (
       writer: ReconciliationWriter = h.transitions,
       options: { wait?: (ms: number) => Promise<void>; log?: Logger } = {},

@@ -1,3 +1,8 @@
+/**
+ * Unit tests for the integration gate: REQUIRE_LOCALSTACK turns an unreachable LocalStack into a
+ * failure, never a silent skip.
+ */
+
 import { describe, expect, it } from 'vitest';
 import { decideIntegrationRun, parseRequireLocalstack } from '#test/integration/localstackGate';
 

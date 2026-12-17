@@ -1,3 +1,8 @@
+/**
+ * Builds outbox events and the deterministic shard keys and event ids that the relay and
+ * reconciler depend on.
+ */
+
 import { createHash } from 'node:crypto';
 import {
   ORDER_EVENT_SCHEMA_VERSION,
@@ -13,6 +18,7 @@ export function reconcileShardFor(orderId: string, shards: number): string {
   return `R#${n}`;
 }
 
+/** Every ReconcileByDeadline shard key, `R#0` .. `R#<shards-1>`. */
 export function allReconcileShards(shards: number): string[] {
   return Array.from({ length: shards }, (_, i) => `R#${i}`);
 }
@@ -59,6 +65,7 @@ export function pendingShardFor(eventId: string, shards: number): string {
   return `P#${n}`;
 }
 
+/** Every PendingByShard shard key, `P#0` .. `P#<shards-1>`. */
 export function allPendingShards(shards: number): string[] {
   return Array.from({ length: shards }, (_, i) => `P#${i}`);
 }

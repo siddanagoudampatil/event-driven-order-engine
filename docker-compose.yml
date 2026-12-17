@@ -1,3 +1,5 @@
+# The local development LocalStack (DynamoDB and SQS on port 4566), with the init hook that creates the engine's tables and queues.
+
 services:
   localstack:
     container_name: order_engine_localstack

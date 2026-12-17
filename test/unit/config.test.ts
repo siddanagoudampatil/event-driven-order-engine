@@ -1,3 +1,8 @@
+/**
+ * Unit tests for configuration parsing, endpoint and credential selection, and write-failure
+ * classification.
+ */
+
 import { describe, expect, it } from 'vitest';
 import { buildDynamoClientConfig } from '#src/aws/clients';
 import { parseConfig } from '#src/config';
@@ -62,6 +67,7 @@ describe('config', () => {
 });
 
 describe('classifyWriteFailure (non-conditional write errors)', () => {
+  // Each SDK error name maps to its write-failure kind; unknown names are ambiguous, never "rejected".
   it.each([
     ['ValidationException', 'rejected'],
     ['ResourceNotFoundException', 'rejected'],

@@ -1,3 +1,5 @@
+/** Unit tests for the saga transaction's shape and the simulated payment provider's decisions. */
+
 import { describe, expect, it } from 'vitest';
 import { SimulatedPaymentGateway, TransientPaymentError } from '#src/payments/paymentGateway';
 import { buildSagaTransaction } from '#src/repositories/saga';
@@ -10,6 +12,7 @@ const TABLES = {
   outbox: 'Outbox',
   outboxPendingShards: 4,
 };
+/** An order with `lines` products. */
 const order = (lines: number): Order => ({
   orderId: '11111111-1111-4111-8111-111111111111',
   customerId: 'c',
@@ -19,6 +22,7 @@ const order = (lines: number): Order => ({
   createdAt: '2026-01-01T00:00:00.000Z',
   updatedAt: '2026-01-01T00:00:00.000Z',
 });
+/** A saga step for that order with the given decision. */
 const step = (lines: number, decision: Parameters<typeof buildSagaTransaction>[1]['decision']) => ({
   order: order(lines),
   eventId: '22222222-2222-4222-8222-222222222222',
@@ -67,6 +71,7 @@ describe('buildSagaTransaction', () => {
 });
 
 describe('SimulatedPaymentGateway', () => {
+  /** A charge request whose idempotency key is derived from the customer id. */
   const req = (customerId: string, amountCents = 100, deliveryAttempt = 1) => ({
     idempotencyKey: `order-${customerId}`,
     orderId: 'o',

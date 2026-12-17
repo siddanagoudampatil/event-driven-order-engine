@@ -13,9 +13,11 @@ timeout_seconds="${TIMEOUT_SECONDS:-180}"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 deadline=$((SECONDS + timeout_seconds))
 
+# fail MESSAGE: prints why LocalStack is not ready and exits 1.
 fail() { echo "LocalStack not ready: $*" >&2; exit 1; }
 
 # Resource names come from the repository's documented configuration, not from this script.
+# env_value NAME: the value of NAME in .env.example.
 env_value() { grep -E "^$1=" "$repo_root/.env.example" | head -n1 | cut -d= -f2- | tr -d '[:space:]'; }
 tables=()
 while IFS= read -r t; do tables+=("$t"); done < <(grep -E '^[A-Z_]+_TABLE=' "$repo_root/.env.example" | cut -d= -f2- | tr -d ' \t\r')
@@ -43,6 +45,7 @@ done
 echo "Services: dynamodb and sqs respond"
 
 # 3. Resources, checked through the container's own CLI so the runner needs no AWS CLI.
+# aws_in ARGS...: runs awslocal inside the container.
 aws_in() { docker exec "$container" awslocal "$@"; }
 for t in "${tables[@]}"; do
   status="$(aws_in dynamodb describe-table --table-name "$t" --query Table.TableStatus --output text)" \

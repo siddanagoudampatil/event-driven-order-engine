@@ -1,9 +1,16 @@
+/**
+ * Integration tests for Idempotency-Key handling against LocalStack: concurrent same-key requests,
+ * body mismatches and logical expiry.
+ */
+
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
 import { hashIdempotencyKey } from '#src/repositories/idempotency';
 import { burstPostOrders, Harness, postOrder } from './harness';
 
+/** A product id unique to this run. */
 const pid = (name: string) => `${name}-${randomUUID().slice(0, 8)}`;
+/** A fresh, valid Idempotency-Key. */
 const newKey = () => `test-${randomUUID()}`;
 
 describe.skipIf(!inject('localstackReachable'))('Idempotency-Key against LocalStack', () => {
@@ -16,6 +23,7 @@ describe.skipIf(!inject('localstackReachable'))('Idempotency-Key against LocalSt
   });
   afterAll(() => h.destroy());
 
+  /** The outbox records for one order. */
   const outboxFor = async (orderId: string) =>
     (await h.scanAll(h.tables.outbox)).filter((r) => r['orderId'] === orderId);
 

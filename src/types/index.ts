@@ -1,3 +1,8 @@
+/**
+ * Zod schemas and TypeScript types for orders, inventory, idempotency records and events, plus
+ * their size limits.
+ */
+
 import { z } from 'zod';
 
 /** DynamoDB TransactWriteItems accepts at most 100 actions. */
@@ -55,9 +60,14 @@ const safeNonNegativeInt = (label: string) =>
     })
     .nonnegative(`${label} cannot be negative`);
 
+/** A safe integer of at least 1. */
 const safePositiveInt = (label: string) =>
   safeNonNegativeInt(label).min(1, `${label} must be an integer greater than zero`);
 
+/**
+ * Every order status the schema accepts; src/domain/orderLifecycle.ts defines which transitions are
+ * allowed.
+ */
 export const OrderStatusSchema = z.enum([
   'PENDING',
   'INVENTORY_RESERVED',
@@ -70,6 +80,7 @@ export const OrderStatusSchema = z.enum([
 ]);
 export type OrderStatus = z.infer<typeof OrderStatusSchema>;
 
+/** A stored order line, with the unit price fixed at creation. */
 export const OrderItemSchema = z.strictObject({
   productId: z.string(requiredOr()).min(1, 'Product identifier is required'),
   quantity: safePositiveInt('Quantity'),
@@ -77,6 +88,7 @@ export const OrderItemSchema = z.strictObject({
 });
 export type OrderItem = z.infer<typeof OrderItemSchema>;
 
+/** An ISO 8601 UTC timestamp string. */
 const isoTimestamp = () => z.iso.datetime({ error: 'Must be ISO 8601 UTC timestamp' });
 
 /**
@@ -123,6 +135,7 @@ export const OrderReconciliationFieldsSchema = z.strictObject({
 });
 export type OrderReconciliationFields = z.infer<typeof OrderReconciliationFieldsSchema>;
 
+/** The full Orders item: the API's order plus the reconciliation fields. */
 export const OrderRecordSchema = z.strictObject({
   ...OrderSchema.shape,
   ...OrderReconciliationFieldsSchema.shape,
@@ -146,6 +159,7 @@ export const CreateOrderItemInputSchema = z.strictObject({
 });
 export type CreateOrderItemInput = z.infer<typeof CreateOrderItemInputSchema>;
 
+/** The POST /orders request body. */
 export const CreateOrderInputSchema = z.strictObject({
   customerId: z.string(requiredOr()).min(1, 'Customer identifier is required').max(256),
   // The raw line count is checked before any line is validated (see boundedArray).
@@ -205,11 +219,12 @@ export const ORDER_EVENT_SCHEMA_VERSION = 1;
 export const OrderEventTypeSchema = z.enum(['ORDER_CREATED', 'ORDER_CANCELLED']);
 export type OrderEventType = z.infer<typeof OrderEventTypeSchema>;
 
+/** The payload of ORDER_CREATED, which the payment worker charges from. */
 export const OrderCreatedPayloadSchema = z.strictObject({
   orderId: z.uuid(),
   customerId: z.string().min(1),
   totalAmountCents: safePositiveInt('Total amount (cents)'),
-  // Events come only from orders created by milestone 2, which hold at most
+  // Events come only from orders created by milestone 2 or later, which hold at most
   // MAX_DISTINCT_PRODUCTS_PER_ORDER (aggregated) lines. Checked before the lines are validated.
   items: boundedArray(OrderItemSchema, { min: 1, max: MAX_DISTINCT_PRODUCTS_PER_ORDER }),
 });
@@ -229,6 +244,7 @@ export const OrderCancelledPayloadSchema = z.strictObject({
 });
 export type OrderCancelledPayload = z.infer<typeof OrderCancelledPayloadSchema>;
 
+// Fields shared by every event envelope, and the relay bookkeeping kept only on outbox records.
 const envelopeFields = {
   eventId: z.uuid(),
   orderId: z.uuid(),

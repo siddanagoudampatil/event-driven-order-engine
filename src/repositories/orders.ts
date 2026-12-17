@@ -1,3 +1,5 @@
+/** Reads orders from the Orders table and converts stored records to the public API shape. */
+
 import { GetCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { OrderRecordSchema, type Order, type OrderRecord } from '#src/types';
 
@@ -20,12 +22,14 @@ export function toPublicOrder(record: OrderRecord): Order {
   return order;
 }
 
+/** OrdersRepository backed by the Orders table. */
 export class DynamoOrdersRepository implements OrdersRepository {
   constructor(
     private readonly clients: { readonly doc: DynamoDBDocumentClient },
     private readonly tableName: string,
   ) {}
 
+  /** Reads the order and strips its reconciliation fields. */
   async get(orderId: string, options: { consistent?: boolean } = {}): Promise<Order | undefined> {
     const record = await this.getRecord(orderId, options);
     return record === undefined ? undefined : toPublicOrder(record);

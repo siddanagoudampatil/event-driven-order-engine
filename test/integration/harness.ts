@@ -1,3 +1,8 @@
+/**
+ * Shared integration-test harness: per-file LocalStack tables and queues, the real app and
+ * processes wired to them, and HTTP helpers.
+ */
+
 import { randomUUID } from 'node:crypto';
 import type { Server } from 'node:http';
 import { connect, type AddressInfo, type Socket } from 'node:net';
@@ -44,6 +49,7 @@ import { DynamoOrdersRepository, type OrdersRepository } from '#src/repositories
 import type { Inventory } from '#src/types';
 import { seedInventory, type SeedProduct } from '#scripts/seedData';
 
+/** Overrides for the app startApp builds. */
 export interface StartAppOptions {
   /** Wrap or replace the transaction writer to inject faults. */
   readonly writer?: OrderCreationWriter;
@@ -148,6 +154,7 @@ export class Harness {
 
   /** Table definitions mirror scripts/localstack-init.sh. */
   protected tableDefinitions(): CreateTableCommandInput[] {
+    /** A pay-per-request table with a string partition key. */
     const simple = (TableName: string, key: string): CreateTableCommandInput => ({
       TableName,
       AttributeDefinitions: [{ AttributeName: key, AttributeType: 'S' }],
@@ -202,6 +209,7 @@ export class Harness {
     ];
   }
 
+  /** Creates every table and waits until each exists. */
   async createTables(): Promise<void> {
     for (const def of this.tableDefinitions()) {
       await this.admin.send(new CreateTableCommand(def));
@@ -209,6 +217,7 @@ export class Harness {
     }
   }
 
+  /** Closes the app servers, deletes this harness's tables and queues, and closes the clients. */
   async destroy(): Promise<void> {
     await Promise.all(this.servers.map((s) => new Promise<void>((resolve) => s.close(() => resolve()))));
     for (const def of this.tableDefinitions()) {
@@ -249,10 +258,12 @@ export class Harness {
     this.lifecycleQueueUrl = lifecycle.QueueUrl ?? '';
   }
 
+  /** Empties the main queue, the DLQ and the lifecycle queue. */
   async purgeQueues(): Promise<void> {
     for (const QueueUrl of [this.queueUrl, this.dlqUrl, this.lifecycleQueueUrl]) await this.sqs.send(new PurgeQueueCommand({ QueueUrl }));
   }
 
+  /** A relay wired to this harness's outbox and queues; `overrides` replaces any dependency. */
   makeRelay(overrides: Partial<OutboxRelayDeps> = {}): OutboxRelay {
     return new OutboxRelay({
       doc: this.clients.doc,
@@ -266,6 +277,7 @@ export class Harness {
     });
   }
 
+  /** A payment worker wired to this harness's tables and queue; each option replaces one dependency. */
   makeWorker(
     options: {
       gateway?: PaymentGateway;
@@ -316,6 +328,7 @@ export class Harness {
     return outcomes;
   }
 
+  /** Sends an arbitrary message body to the main queue, e.g. a poison message. */
   async sendRaw(body: string): Promise<void> {
     await this.sqs.send(new SendMessageCommand({ QueueUrl: this.queueUrl, MessageBody: body }));
   }
@@ -338,6 +351,7 @@ export class Harness {
     return [...seen.values()];
   }
 
+  /** Approximate visible and in-flight message counts for a queue. */
   async queueDepth(queueUrl: string): Promise<{ visible: number; inFlight: number }> {
     const out = await this.sqs.send(
       new GetQueueAttributesCommand({
@@ -365,6 +379,7 @@ export class Harness {
     return items;
   }
 
+  /** Seeds products into this harness's Inventory table. */
   seed(products: readonly SeedProduct[]): Promise<Inventory[]> {
     return seedInventory(this.clients.doc, this.inventoryTable, products);
   }
@@ -425,12 +440,14 @@ export class Harness {
   }
 }
 
+/** Connection and request counters for one server started by startApp. */
 export interface ServerStats {
   accepted: number;
   inFlight: number;
   maxInFlight: number;
 }
 
+/** One parsed response from burstPostOrders. */
 export interface BurstResult {
   readonly status: number;
   readonly body: Record<string, unknown>;
@@ -493,6 +510,7 @@ export async function burstPostOrders(
   return Promise.allSettled(pending);
 }
 
+/** Writes one HTTP/1.1 POST on an open socket and parses the response once the server closes it. */
 function rawPost(
   socket: Socket,
   host: string,
@@ -537,6 +555,7 @@ function rawPost(
 export function captureLogger(): { logger: Logger; lines: Array<Record<string, unknown>> } {
   const lines: Array<Record<string, unknown>> = [];
   const logger = createLogger('info', {
+    /** pino writes one JSON line per call. */
     write(chunk: string) {
       lines.push(JSON.parse(chunk) as Record<string, unknown>);
     },
@@ -544,12 +563,15 @@ export function captureLogger(): { logger: Logger; lines: Array<Record<string, u
   return { logger, lines };
 }
 
+/** Log levels TEST_LOG_LEVEL may name. */
 const LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'] as const;
+/** The app's log level in tests: TEST_LOG_LEVEL if it names a valid level, else silent. */
 function testLogLevel(): (typeof LEVELS)[number] {
   const wanted = process.env['TEST_LOG_LEVEL'];
   return LEVELS.find((l) => l === wanted) ?? 'silent';
 }
 
+/** POSTs a JSON order and returns the status with the parsed body. */
 export async function postOrder(
   base: string,
   body: unknown,

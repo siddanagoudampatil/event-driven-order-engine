@@ -1,3 +1,8 @@
+/**
+ * Writes a new order, its stock reservations, its ORDER_CREATED event and its idempotency record
+ * in one transaction.
+ */
+
 import type { DynamoDBDocumentClient, TransactWriteCommandInput } from '@aws-sdk/lib-dynamodb';
 import type { TxRetryPolicy } from '#src/config';
 import type { ReservationLine } from '#src/domain/orderMath';
@@ -17,6 +22,7 @@ import {
 import { explainInventoryConditionFailure, inventoryUpdateAction } from './inventoryActions';
 import { executeTransaction, TransactionCancelledError, type ExecuteOptions } from './transactions';
 
+/** Table names the order-creation transaction writes to. */
 export interface OrderCreationTables {
   readonly inventory: string;
   readonly orders: string;
@@ -44,6 +50,7 @@ export interface OrderCreationAttempt {
   readonly reconciliation?: { readonly reservationExpiresAt: string; readonly reconcileShard: string };
 }
 
+/** What each transaction action wrote, index-aligned with TransactItems, for mapping cancellation reasons. */
 export type CreationAction =
   | { readonly kind: 'inventory'; readonly line: ReservationLine }
   | { readonly kind: 'order' }
@@ -126,6 +133,7 @@ export interface OrderCreationWriter {
   create(attempt: OrderCreationAttempt): Promise<void>;
 }
 
+/** OrderCreationWriter backed by a DynamoDB transaction. */
 export class DynamoOrderCreationWriter implements OrderCreationWriter {
   constructor(
     private readonly clients: { readonly docNoRetry: DynamoDBDocumentClient },
@@ -135,6 +143,10 @@ export class DynamoOrderCreationWriter implements OrderCreationWriter {
     private readonly execOptions: Pick<ExecuteOptions, 'sleep' | 'random' | 'onRetry'> = {},
   ) {}
 
+  /**
+   * Runs the creation transaction and turns a definitive cancellation into the matching domain error.
+   * Every retry resends the identical transaction, so one attempt can commit at most one order.
+   */
   async create(attempt: OrderCreationAttempt): Promise<void> {
     const { input, actions } = buildOrderCreationTransaction(this.tables, attempt);
     try {
@@ -150,7 +162,10 @@ export class DynamoOrderCreationWriter implements OrderCreationWriter {
     }
   }
 
-  /** Maps index-aligned cancellation reasons to the action that failed. */
+  /**
+   * Maps index-aligned cancellation reasons to the action that failed. Nothing was written when
+   * this runs, so every error it returns describes a request that committed nothing.
+   */
   private async explain(
     err: TransactionCancelledError,
     actions: readonly CreationAction[],
@@ -163,6 +178,7 @@ export class DynamoOrderCreationWriter implements OrderCreationWriter {
         cause: err,
       });
     }
+    /** The index of the action of `kind` whose condition failed, or -1. */
     const failed = (kind: CreationAction['kind']) =>
       actions.findIndex((a, i) => a.kind === kind && reasons[i]?.Code === 'ConditionalCheckFailed');
 

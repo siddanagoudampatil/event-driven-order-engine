@@ -1,8 +1,14 @@
+/**
+ * Unit tests for the simulated provider's lookup and void, which the reconciler uses to settle
+ * stuck payments.
+ */
+
 import { describe, expect, it } from 'vitest';
 import { InMemoryPaymentAttemptStore } from '#src/payments/paymentAttemptStore';
 import { SimulatedPaymentGateway, type ChargeRequest } from '#src/payments/paymentGateway';
 
 const KEY = 'order-11111111-1111-4111-8111-111111111111';
+/** A charge request for the test's fixed order key. */
 const req = (customerId = 'cust', deliveryAttempt = 1): ChargeRequest => ({
   idempotencyKey: KEY,
   orderId: '11111111-1111-4111-8111-111111111111',

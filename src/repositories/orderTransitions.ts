@@ -23,12 +23,14 @@ type TransactItems = NonNullable<TransactWriteCommandInput['TransactItems']>;
 
 export const RESERVATION_EXPIRED = 'RESERVATION_EXPIRED';
 
+/** Table names the transition writes touch. */
 export interface TransitionTables {
   readonly inventory: string;
   readonly orders: string;
   readonly outbox: string;
 }
 
+/** Deadlines and shard counts the transition writes need. */
 export interface TransitionSettings {
   /** The reconciler looks at a PAYMENT_PENDING order this long after the claim. */
   readonly paymentPendingTimeoutMs: number;
@@ -82,6 +84,10 @@ export function paidAction(table: string, orderId: string, paymentReference: str
   };
 }
 
+/**
+ * Which status a cancellation leaves: PAYMENT_PENDING, or INVENTORY_RESERVED past its reservation
+ * deadline.
+ */
 export type CancelFrom = 'PAYMENT_PENDING' | 'EXPIRED_RESERVATION';
 
 /**
@@ -145,6 +151,7 @@ export type PaymentResolution =
   | { readonly outcome: 'PAID'; readonly paymentReference: string }
   | { readonly outcome: 'CANCELLED'; readonly cancelReason: string };
 
+/** The transaction that applies the provider's definitive answer to a PAYMENT_PENDING order. */
 export function buildPaymentResolution(
   tables: TransitionTables,
   order: Pick<Order, 'orderId' | 'customerId' | 'items'>,
@@ -174,6 +181,10 @@ export function buildRescheduleInput(table: string, orderId: string, seenReconci
   };
 }
 
+/**
+ * 'applied': this write changed the order; 'conflict': its status condition failed and nothing was
+ * written.
+ */
 export type TransitionResult = 'applied' | 'conflict';
 
 /** Claim and expiry cancellation, as the payment worker uses them. */
@@ -186,11 +197,15 @@ export interface PaymentClaimRepository {
 
 /** Everything the reconciler writes. */
 export interface ReconciliationWriter {
+  /** INVENTORY_RESERVED -> CANCELLED once the reservation deadline has passed. */
   cancelExpired(order: Order, now: string): Promise<TransitionResult>;
+  /** PAYMENT_PENDING -> PAID or CANCELLED, from the provider's answer. */
   resolvePayment(order: Order, resolution: PaymentResolution, now: string): Promise<TransitionResult>;
+  /** Moves a PAYMENT_PENDING order's next check to `nextAt`. */
   reschedule(orderId: string, seenReconcileAt: string, nextAt: string): Promise<TransitionResult>;
 }
 
+/** Claim, cancellation, payment resolution and rescheduling as conditional DynamoDB writes. */
 export class DynamoOrderTransitions implements PaymentClaimRepository, ReconciliationWriter {
   constructor(
     private readonly clients: { readonly doc: DynamoDBDocumentClient; readonly docNoRetry: DynamoDBDocumentClient },
@@ -200,10 +215,12 @@ export class DynamoOrderTransitions implements PaymentClaimRepository, Reconcili
     private readonly execOptions: Pick<ExecuteOptions, 'sleep' | 'random' | 'onRetry'> = {},
   ) {}
 
+  /** Claims the order for payment with one conditional update. */
   claim(order: Order, now: string): Promise<TransitionResult> {
     return this.update(buildClaimInput(this.tables.orders, order, now, this.settings));
   }
 
+  /** Cancels an expired reservation and releases its stock in one transaction. */
   cancelExpired(order: Order, now: string): Promise<TransitionResult> {
     return this.transact(
       'reconcileExpiry',
@@ -212,6 +229,7 @@ export class DynamoOrderTransitions implements PaymentClaimRepository, Reconcili
     );
   }
 
+  /** Marks the order PAID, or cancels it and releases its stock, in one transaction. */
   resolvePayment(order: Order, resolution: PaymentResolution, now: string): Promise<TransitionResult> {
     return this.transact(
       'reconcilePayment',
@@ -220,10 +238,12 @@ export class DynamoOrderTransitions implements PaymentClaimRepository, Reconcili
     );
   }
 
+  /** Pushes the next check later with one conditional update. */
   reschedule(orderId: string, seenReconcileAt: string, nextAt: string): Promise<TransitionResult> {
     return this.update(buildRescheduleInput(this.tables.orders, orderId, seenReconcileAt, nextAt));
   }
 
+  /** Sends a conditional update, reporting a failed condition as 'conflict'. */
   private async update(input: UpdateCommandInput): Promise<TransitionResult> {
     try {
       await this.clients.doc.send(new UpdateCommand(input));

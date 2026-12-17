@@ -1,3 +1,8 @@
+/**
+ * Unit tests for the HTTP layer: status codes, sanitized errors, idempotent replays and bounded
+ * validation output.
+ */
+
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -24,6 +29,7 @@ interface Fakes {
   idempotency?: IdempotencyRepository;
 }
 
+/** Starts the app on an ephemeral port with in-memory fakes; `fakes` overrides individual dependencies. */
 async function start(fakes: Fakes = {}) {
   const inventory: InventoryRepository = {
     getPrices: async (ids) => new Map(ids.map((id) => [id, 100])),
@@ -45,6 +51,7 @@ async function start(fakes: Fakes = {}) {
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
+/** POSTs a raw body to /orders with a JSON content type. */
 const post = (base: string, body: string, headers: Record<string, string> = {}) =>
   fetch(`${base}/orders`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body });
 const validBody = JSON.stringify({ customerId: 'c', items: [{ productId: 'FLASH-001', quantity: 1 }] });
@@ -183,6 +190,7 @@ describe('HTTP mapping', () => {
       createdAt: '2026-01-01T00:00:00.000Z',
       updatedAt: '2026-01-01T00:01:00.000Z',
     };
+    /** An idempotency record for the original order, active until 2999, with the given request hash. */
     const record = (requestHash: string): IdempotencyRecord => ({
       keyHash: hashIdempotencyKey(KEY),
       requestHash,

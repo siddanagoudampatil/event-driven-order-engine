@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# LocalStack init hook: creates the queues, tables and indexes the engine needs. Idempotent, so it also upgrades an existing environment in place.
+
 set -euo pipefail
 
 AWS_REGION="${AWS_DEFAULT_REGION:-us-east-1}"
@@ -14,6 +16,7 @@ fi
 
 echo "=== Initializing LocalStack AWS Resources (${AWS_REGION}) ==="
 
+# create_queue_if_missing NAME: creates the SQS queue unless it already exists.
 create_queue_if_missing() {
   local queue_name="$1"
   if $AWS_CMD sqs get-queue-url --queue-name "$queue_name" >/dev/null 2>&1; then
@@ -47,6 +50,7 @@ configure_event_queues() {
   $AWS_CMD sqs set-queue-attributes --queue-url "$queue_url" --attributes "$attrs"
 }
 
+# create_table_if_missing NAME KEY: creates an on-demand table with a string partition key KEY unless it exists.
 create_table_if_missing() {
   local table_name="$1"
   local key_attr="$2"
@@ -62,6 +66,7 @@ create_table_if_missing() {
   fi
 }
 
+# create_outbox_table_if_missing: creates the Outbox table with its PendingByShard index unless it exists.
 create_outbox_table_if_missing() {
   local table_name="Outbox"
   if $AWS_CMD dynamodb describe-table --table-name "$table_name" >/dev/null 2>&1; then
@@ -112,6 +117,7 @@ ensure_orders_reconcile_index() {
   echo "GSI ${index_name} on ${table_name} is ACTIVE."
 }
 
+# enable_ttl_if_disabled TABLE ATTR: turns on DynamoDB TTL for TABLE on ATTR unless it is already on.
 enable_ttl_if_disabled() {
   local table_name="$1"
   local attr="$2"

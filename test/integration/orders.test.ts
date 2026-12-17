@@ -1,3 +1,8 @@
+/**
+ * Integration tests for order creation and reads against LocalStack, including atomic rollback
+ * when the transaction fails.
+ */
+
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
 import { PutCommand } from '@aws-sdk/lib-dynamodb';
@@ -110,6 +115,7 @@ describe.skipIf(!inject('localstackReachable'))('orders API against LocalStack',
   });
 
   describe('atomic creation: failures leave nothing partial (milestone 2 replaces compensation)', () => {
+    /** The outbox records for one order. */
     const outboxFor = async (orderId: string) =>
       (await h.scanAll(h.tables.outbox)).filter((r) => r['orderId'] === orderId);
 

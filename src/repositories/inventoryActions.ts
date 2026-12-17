@@ -1,3 +1,8 @@
+/**
+ * Builds the guarded inventory updates used inside transactions and explains why one of them
+ * failed.
+ */
+
 import type { ReservationLine } from '#src/domain/orderMath';
 import {
   InsufficientStockError,
@@ -35,6 +40,7 @@ const EXPRESSIONS: Record<InventoryOp, { update: string; condition: string }> = 
   },
 };
 
+/** The TransactWriteItems action that reserves or releases `line.quantity` of one product. */
 export function inventoryUpdateAction(table: string, op: InventoryOp, line: ReservationLine, now: string) {
   return {
     Update: {

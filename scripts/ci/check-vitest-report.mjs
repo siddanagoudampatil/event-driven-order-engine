@@ -18,6 +18,7 @@ const root = process.cwd();
 const report = JSON.parse(readFileSync(reportPath, 'utf8'));
 const problems = [];
 
+// The test files under `dir`, as sorted repository-relative paths.
 const onDisk = (dir) =>
   readdirSync(join(root, dir), { recursive: true })
     .map(String)

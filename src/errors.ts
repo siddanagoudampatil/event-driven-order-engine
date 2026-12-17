@@ -4,8 +4,10 @@
  * the underlying cause is kept on `cause` for logging only.
  */
 
+/** The write paths named in error messages and logs. */
 export type WriteOperation = 'createOrder' | 'sagaPayment' | 'publishEvent' | 'reconcileExpiry' | 'reconcilePayment';
 
+/** Base class for expected failures: each carries a stable `code`, and `name` is set to the subclass name. */
 export abstract class DomainError extends Error {
   abstract readonly code: string;
   constructor(message: string, options?: { cause?: unknown }) {
@@ -41,7 +43,7 @@ export class ProductNotFoundError extends DomainError {
 /**
  * An inventory record does not match the stock/reserved/available representation (for example,
  * an item written before `available` existed). Never reported as insufficient stock.
- * Fix locally by restarting LocalStack and reseeding (see README).
+ * Fix locally by recreating LocalStack and reseeding (see docs/OPERATIONS.md, "Local setup").
  */
 export class MalformedInventoryError extends DomainError {
   readonly code = 'MALFORMED_INVENTORY';

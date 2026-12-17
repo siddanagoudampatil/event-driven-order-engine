@@ -1,3 +1,8 @@
+/**
+ * Keeps Zod validation errors bounded, so a hostile request body cannot produce a huge 400
+ * response or log line.
+ */
+
 import type { z } from 'zod';
 
 /** At most this many validation issues are returned in an HTTP 400 body. */
@@ -6,6 +11,7 @@ export const MAX_RESPONSE_ISSUES = 20;
 const MAX_MESSAGE_CHARS = 200;
 const MAX_LISTED_KEYS = 20;
 
+/** Shortens `text` to `max` characters, marking the cut with an ellipsis. */
 const truncate = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, max)}…`);
 
 /** A copy of the issue that is safe and small to serialize. */

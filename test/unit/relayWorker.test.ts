@@ -1,3 +1,8 @@
+/**
+ * Unit tests for the outbox relay, message parsing and PaymentWorker.handle, with fake DynamoDB
+ * and SQS clients.
+ */
+
 import type { Message, SQSClient } from '@aws-sdk/client-sqs';
 import { ChangeMessageVisibilityCommand, DeleteMessageCommand } from '@aws-sdk/client-sqs';
 import { QueryCommand, UpdateCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
@@ -12,6 +17,7 @@ import type { Order } from '#src/types';
 import { parseMessageBody, PaymentWorker } from '#src/worker/paymentWorker';
 
 const log = createLogger('silent');
+/** An INVENTORY_RESERVED order whose id is derived from `i`. */
 const order = (i = 0, customerId = 'cust'): Order => ({
   orderId: `11111111-1111-4111-8111-${String(i).padStart(12, '0')}`,
   customerId,
@@ -21,10 +27,15 @@ const order = (i = 0, customerId = 'cust'): Order => ({
   createdAt: '2026-01-01T00:00:00.000Z',
   updatedAt: '2026-01-01T00:00:00.000Z',
 });
+/** The pending ORDER_CREATED outbox record for order `i`. */
 const record = (i: number) =>
   orderCreatedOutboxRecord(order(i), `22222222-2222-4222-8222-${String(i).padStart(12, '0')}`, 1);
 
 describe('OutboxRelay', () => {
+  /**
+   * A relay over `total` pending records served `pageSize` at a time, with a sender that accepts
+   * entries per `accept`.
+   */
   function setup(total: number, pageSize: number, accept: (e: BatchEntry, i: number) => boolean) {
     const records = Array.from({ length: total }, (_, i) => record(i));
     const cleared: string[] = [];
@@ -130,6 +141,10 @@ describe('parseMessageBody: bounded rejection detail', () => {
 });
 
 describe('PaymentWorker.handle', () => {
+  /**
+   * A worker over a fake SQS client that records commands, a fixed order, a claim that always
+   * succeeds and the given saga overrides.
+   */
   function setup(saga: Partial<SagaRepository>, o: Order = order(1)) {
     const sent: object[] = [];
     const sqs = { send: async (cmd: object) => void sent.push(cmd) } as unknown as SQSClient;
@@ -144,12 +159,14 @@ describe('PaymentWorker.handle', () => {
       settings: { waitTimeSeconds: 0, maxMessages: 10, visibilityTimeoutSeconds: 30, retryDelaySeconds: 3, maxProcessingSeconds: 60 },
       log,
     });
+    /** An SQS message carrying `b`, with the given receive count. */
     const message = (receiveCount = 1, b = JSON.stringify(toEnvelope(record(1)))): Message => ({
       MessageId: 'm',
       ReceiptHandle: 'rh',
       Body: b,
       Attributes: { ApproximateReceiveCount: String(receiveCount) },
     });
+    /** How many DeleteMessage calls the worker made. */
     const deletes = () => sent.filter((c) => c instanceof DeleteMessageCommand).length;
     return { worker, gateway, sent, message, deletes };
   }

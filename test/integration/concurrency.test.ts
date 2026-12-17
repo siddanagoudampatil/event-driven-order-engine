@@ -18,6 +18,7 @@ import { burstPostOrders, captureLogger, Harness } from './harness';
  * 'elimination'), and the logged cause of any non-201/409 response, so a regression can be traced
  * instead of guessed at.
  */
+
 /** Socket errors carry `code` directly (or on `cause`); anything else reports its message. */
 function networkErrorCode(reason: unknown): string {
   for (const candidate of [reason, reason instanceof Error ? reason.cause : undefined]) {
