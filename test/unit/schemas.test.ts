@@ -1,3 +1,8 @@
+/**
+ * Unit tests for the Zod schemas: the strict request contract, safe-integer money and counters,
+ * and size limits checked before element validation.
+ */
+
 import { describe, expect, it } from 'vitest';
 import { aggregateLines } from '#src/domain/orderMath';
 import {
@@ -11,6 +16,7 @@ import {
 
 const valid = { customerId: 'cust-1', items: [{ productId: 'FLASH-001', quantity: 1 }] };
 
+/** The validation issues for an input that must be rejected; the call asserts that it is. */
 function issuesFor(input: unknown) {
   const result = CreateOrderInputSchema.safeParse(input);
   expect(result.success).toBe(false);
@@ -102,6 +108,7 @@ describe('money and counters are safe integers', () => {
 });
 
 describe('size limits are checked before per-element validation (Zod 4 migration, GHSA-mrhx-c7xc-m3w5)', () => {
+  /** A valid request line for product `i`. */
   const line = (i: number) => ({ productId: `P-${i}`, quantity: 1 });
 
   it(`accepts exactly ${MAX_LINE_ITEMS_PER_REQUEST} raw lines and rejects ${MAX_LINE_ITEMS_PER_REQUEST + 1} with one issue`, () => {
@@ -134,6 +141,7 @@ describe('size limits are checked before per-element validation (Zod 4 migration
   });
 
   it('event payload items are bounded to 97 before element validation', () => {
+    /** An ORDER_CREATED envelope with the given payload items. */
     const envelope = (items: unknown[]) => ({
       eventId: '22222222-2222-4222-8222-222222222222',
       eventType: 'ORDER_CREATED',
@@ -142,6 +150,7 @@ describe('size limits are checked before per-element validation (Zod 4 migration
       schemaVersion: 1,
       payload: { orderId: '11111111-1111-4111-8111-111111111111', customerId: 'c', totalAmountCents: 1, items },
     });
+    /** A valid stored order line for product `i`. */
     const priced = (i: number) => ({ productId: `P-${i}`, quantity: 1, unitPriceCents: 1 });
     expect(OrderEventEnvelopeSchema.safeParse(envelope(Array.from({ length: 97 }, (_, i) => priced(i)))).success).toBe(true);
     const over = OrderEventEnvelopeSchema.safeParse(envelope(Array.from({ length: 87_000 }, () => ({}))));

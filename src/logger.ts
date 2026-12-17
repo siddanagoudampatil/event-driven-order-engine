@@ -1,3 +1,5 @@
+/** Structured logging: one pino factory shared by the API and the background processes. */
+
 import pino, { type DestinationStream, type Logger, type LevelWithSilent } from 'pino';
 
 export type { Logger };

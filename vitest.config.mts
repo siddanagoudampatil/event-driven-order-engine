@@ -1,3 +1,5 @@
+// Vitest configuration: the unit and integration projects, source-condition resolution and coverage settings.
+
 import { defineConfig } from 'vitest/config';
 
 /**

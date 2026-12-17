@@ -1,3 +1,8 @@
+/**
+ * Integration tests for the outbox relay against LocalStack: pagination, partial batch failures
+ * and a crash between send and clear.
+ */
+
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, inject, it } from 'vitest';
 import { SimulatedPaymentGateway } from '#src/payments/paymentGateway';
@@ -5,6 +10,7 @@ import { SqsMessageSender, type BatchEntry, type MessageSender } from '#src/rela
 import { OrderEventEnvelopeSchema } from '#src/types';
 import { Harness, postOrder } from './harness';
 
+/** A product id unique to this run. */
 const pid = (name: string) => `${name}-${randomUUID().slice(0, 8)}`;
 
 describe.skipIf(!inject('localstackReachable'))('outbox relay against LocalStack', () => {
@@ -23,6 +29,7 @@ describe.skipIf(!inject('localstackReachable'))('outbox relay against LocalStack
     await h.purgeQueues();
   });
 
+  /** Seeds a product with `n` units and creates `n` one-unit orders for it through the API. */
   async function createOrders(n: number, customer = 'relay') {
     const p = pid('RELAY');
     await h.seed([{ productId: p, stock: n, priceCents: 100 }]);
@@ -34,6 +41,7 @@ describe.skipIf(!inject('localstackReachable'))('outbox relay against LocalStack
     }
     return { productId: p, orderIds: ids };
   }
+  /** Outbox records still waiting to be published. */
   const pending = async () => (await h.scanAll(h.tables.outbox)).filter((r) => r['pendingShard'] !== undefined);
 
   it('publishes every pending record (paginated query, batches of <= 10) and clears it', async () => {
@@ -69,6 +77,7 @@ describe.skipIf(!inject('localstackReachable'))('outbox relay against LocalStack
     const real = new SqsMessageSender(h.sqs, h.queueUrl);
     const rejected = new Set<string>();
     const flaky: MessageSender = {
+      /** Sends every other entry for real and reports the rest as failed. */
       async sendBatch(entries: readonly BatchEntry[]) {
         const accept = entries.filter((_, i) => i % 2 === 0);
         const reject = entries.filter((_, i) => i % 2 === 1);

@@ -1,3 +1,8 @@
+/**
+ * Unit tests for the reservation, payment-check and reconciler settings: defaults, overrides and
+ * startup validation.
+ */
+
 import { describe, expect, it } from 'vitest';
 import { parseConfig } from '#src/config';
 

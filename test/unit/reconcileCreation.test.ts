@@ -1,3 +1,5 @@
+/** Unit tests for how new orders get their reservation deadline and ReconcileByDeadline keys. */
+
 import { describe, expect, it, vi } from 'vitest';
 import { orderCreatedOutboxRecord, reconcileShardFor } from '#src/domain/events';
 import { createLogger } from '#src/logger';
@@ -9,6 +11,7 @@ const ORDER_ID = '11111111-1111-4111-8111-111111111111';
 const NOW = new Date('2026-01-01T00:00:00.000Z');
 const TABLES = { inventory: 'Inventory', orders: 'Orders', outbox: 'Outbox', idempotency: 'IdempotencyKeys' };
 
+/** An OrderService with stub repositories, fixed ids and a fixed clock; `create` places a one-line order. */
 function service(options: { reservationTimeoutMs?: number; reconcileShards?: number } = {}) {
   const ids = [ORDER_ID, '33333333-3333-4333-8333-333333333333', '44444444-4444-4444-8444-444444444444'];
   let n = 0;
@@ -24,6 +27,7 @@ function service(options: { reservationTimeoutMs?: number; reconcileShards?: num
     newId: () => ids[n++ % ids.length] ?? ORDER_ID,
     now: () => NOW,
   });
+  /** Places a one-line order through the service. */
   const create = () =>
     svc.createOrder({ customerId: 'c', items: [{ productId: 'A', quantity: 1 }] }, { log: createLogger('silent') });
   return { writer, create };

@@ -1,3 +1,8 @@
+/**
+ * The reconciler: finds orders left in a live status past their deadline and moves them to a
+ * terminal state.
+ */
+
 import { QueryCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { allReconcileShards } from '#src/domain/events';
 import type { Logger } from '#src/logger';
@@ -36,6 +41,7 @@ export interface ReconcileMetrics {
   durationMs: number;
 }
 
+/** The ReconcileMetrics counter that one candidate's outcome increments. */
 type Bucket = Exclude<keyof ReconcileMetrics, 'candidates' | 'durationMs'>;
 
 /** Where the next page of a shard starts: the index's LastEvaluatedKey. Opaque to the reconciler. */
@@ -49,15 +55,21 @@ export interface CandidatePage {
 
 /** Orders due for a look, from the sparse ReconcileByDeadline index (eventually consistent). */
 export interface CandidateSource {
+  /**
+   * Up to `limit` order ids in `shard` whose check time is at or before `nowIso`, oldest first.
+   * The index is eventually consistent, so each id is only a candidate to re-check.
+   */
   due(shard: string, nowIso: string, limit: number, cursor?: CandidateCursor): Promise<CandidatePage>;
 }
 
+/** CandidateSource that queries the ReconcileByDeadline index of the Orders table. */
 export class DynamoCandidateSource implements CandidateSource {
   constructor(
     private readonly doc: DynamoDBDocumentClient,
     private readonly ordersTable: string,
   ) {}
 
+  /** One index query page; the cursor is DynamoDB's LastEvaluatedKey. */
   async due(shard: string, nowIso: string, limit: number, cursor?: CandidateCursor): Promise<CandidatePage> {
     const out = await this.doc.send(
       new QueryCommand({
@@ -74,8 +86,10 @@ export class DynamoCandidateSource implements CandidateSource {
   }
 }
 
+/** The data sources, writer, provider and settings a Reconciler is built from. */
 export interface ReconcilerDeps {
   readonly candidates: CandidateSource;
+  /** Order reads: `getRecord` returns the stored order with its reconciliation fields (read consistently). */
   readonly orders: { getRecord(orderId: string, options: { consistent: boolean }): Promise<OrderRecord | undefined> };
   readonly writer: ReconciliationWriter;
   readonly gateway: PaymentRecoveryGateway;
@@ -130,11 +144,16 @@ export class Reconciler {
     this.wait = deps.wait ?? ((ms) => this.idle(ms));
   }
 
+  /** Asks run() to stop after the in-flight pass; the default wait also ends early. */
   stop(): void {
     this.stopping = true;
   }
 
-  /** One pass: one page of up to batchSize due candidates per shard, resuming where the last pass stopped. */
+  /**
+   * One pass: one page of up to batchSize due candidates per shard, resuming where the last pass
+   * stopped. Each cursor moves past its page whatever happened to its orders, so orders that keep
+   * failing cannot hide newer due orders.
+   */
   async runOnce(): Promise<ReconcileMetrics> {
     const started = Date.now();
     const nowIso = this.now().toISOString();
@@ -159,6 +178,7 @@ export class Reconciler {
     }
     metrics.candidates = ids.length;
     let next = 0;
+    /** Each worker takes the next unprocessed candidate until the list is exhausted. */
     const worker = async () => {
       while (next < ids.length) {
         const orderId = ids[next++] as string;
@@ -190,6 +210,7 @@ export class Reconciler {
     this.deps.log.info('reconciler stopped');
   }
 
+  /** The default wait: sleeps up to `ms`, ending early on stop(). */
   private async idle(ms: number): Promise<void> {
     const until = Date.now() + ms;
     while (!this.stopping && Date.now() < until) {
@@ -197,6 +218,12 @@ export class Reconciler {
     }
   }
 
+  /**
+   * Decides and acts on one candidate from a strongly consistent read of the order, never from the
+   * index entry alone. Every write it makes is conditioned on the status it read, so racing the
+   * worker cannot release stock twice. Failures are counted, not thrown, so one bad order cannot
+   * end the pass.
+   */
   private async reconcileOne(orderId: string, nowIso: string): Promise<Bucket> {
     const log = this.deps.log.child({ orderId });
     try {
@@ -222,6 +249,12 @@ export class Reconciler {
     }
   }
 
+  /**
+   * Asks the provider about the order's payment key, voiding it when no attempt can still charge,
+   * and applies the answer. The order stays PAYMENT_PENDING until the provider gives a definitive
+   * one, and a payment that was never found cancels it only after a confirmed void, so no charge can
+   * land on a cancelled order.
+   */
   private async resolvePayment(record: OrderRecord, nowIso: string, log: Logger): Promise<Bucket> {
     const key = paymentIdempotencyKey(record.orderId);
     let answer: PaymentLookup | VoidResult;
@@ -262,6 +295,10 @@ export class Reconciler {
     return resolution.outcome === 'PAID' ? 'paymentPaid' : 'paymentCancelled';
   }
 
+  /**
+   * Moves the order's next check later, only if the order is unchanged since it was read. A failure
+   * is only logged, since the next pass sees the order again.
+   */
   private async reschedule(record: OrderRecord, nowIso: string, log: Logger): Promise<void> {
     if (record.reconcileAt === undefined) return;
     const nextAt = new Date(new Date(nowIso).getTime() + this.deps.recheckDelayMs).toISOString();

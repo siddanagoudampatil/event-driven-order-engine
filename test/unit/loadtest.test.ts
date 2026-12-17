@@ -1,3 +1,5 @@
+/** Unit tests for the load test's safety guards and its run summaries. */
+
 import { describe, expect, it } from 'vitest';
 import { assertSafeEndpoint, median, parsePort, summarizeRun, type AutocannonResult } from '#scripts/loadtest';
 
@@ -27,6 +29,7 @@ describe('loadtest guards (fail closed)', () => {
 });
 
 describe('loadtest summaries', () => {
+  /** A clean 30 s autocannon result with 3000 responses, all 201; `over` replaces fields. */
   const result = (over: Partial<AutocannonResult> = {}): AutocannonResult => ({
     duration: 30,
     errors: 0,
@@ -66,6 +69,8 @@ describe('loadtest summaries', () => {
     expect(summarizeRun(result({ statusCodeStats: {} })).clean).toBe(false);
   });
 
+  // The median takes the middle value of an odd count, averages the two middle values of an even
+  // count, and rejects an empty list.
   it('median of odd and even counts', () => {
     expect(median([3, 1, 2])).toBe(2);
     expect(median([4, 1, 3, 2])).toBe(2.5);

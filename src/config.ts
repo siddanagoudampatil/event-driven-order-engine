@@ -22,6 +22,7 @@ export const REAL_AWS_SENTINEL = 'aws';
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]', 'localstack']);
 
 let envFileLoaded = false;
+/** Loads `.env` into process.env once per process, if the file exists; existing variables win. */
 export function loadEnvFile(path = resolve(process.cwd(), '.env')): void {
   if (envFileLoaded) return;
   envFileLoaded = true;
@@ -72,7 +73,7 @@ const EnvSchema = z.object({
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
   /** Simulated provider's own attempt store, shared by the worker and the reconciler. */
   PAYMENT_ATTEMPTS_TABLE: z.string().trim().min(1).default('PaymentAttempts'),
-  /** ORDER_CANCELLED events (no consumer in this milestone); the payment worker never reads it. */
+  /** ORDER_CANCELLED events (no consumer yet); the payment worker never reads it. */
   ORDER_LIFECYCLE_QUEUE: z.string().trim().min(1).default('order-lifecycle-events'),
   /** An INVENTORY_RESERVED order not claimed for payment by createdAt + this is cancelled. */
   RESERVATION_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(MAX_TIMEOUT_MS).default(DEFAULT_RESERVATION_TIMEOUT_MS),
@@ -87,6 +88,7 @@ const EnvSchema = z.object({
   RECONCILE_SHARDS: z.coerce.number().int().min(1).max(64).default(DEFAULT_RECONCILE_SHARDS),
 });
 
+/** Validated runtime configuration shared by the API and the background processes. */
 export interface AppConfig {
   /** Undefined means "use real AWS endpoints". */
   readonly endpoint: string | undefined;
@@ -120,6 +122,7 @@ export interface AppConfig {
   readonly reconciliation: ReconciliationSettings;
 }
 
+/** Reservation and payment deadlines, plus the reconciler's shard count, pass interval and batch size. */
 export interface ReconciliationSettings {
   readonly reservationTimeoutMs: number;
   readonly paymentPendingTimeoutMs: number;
@@ -128,6 +131,7 @@ export interface ReconciliationSettings {
   readonly batchSize: number;
 }
 
+/** SQS receive, visibility and retry settings for the payment worker. */
 export interface WorkerSettings {
   readonly waitTimeSeconds: number;
   readonly maxMessages: number;
@@ -136,12 +140,14 @@ export interface WorkerSettings {
   readonly maxProcessingSeconds: number;
 }
 
+/** Bounded retry budget and backoff range for DynamoDB transactions. */
 export interface TxRetryPolicy {
   readonly maxAttempts: number;
   readonly baseDelayMs: number;
   readonly maxDelayMs: number;
 }
 
+/** Whether the endpoint's host is a local LocalStack host, the only case that gets dummy credentials. */
 export function isLocalStackEndpoint(endpoint: string | undefined): boolean {
   if (endpoint === undefined) return false;
   try {
@@ -151,6 +157,10 @@ export function isLocalStackEndpoint(endpoint: string | undefined): boolean {
   }
 }
 
+/**
+ * Validates `env` and builds AppConfig, rejecting timeout combinations that would break the
+ * worker's long poll or let the reconciler act on a payment the worker may still be processing.
+ */
 export function parseConfig(env: NodeJS.ProcessEnv): AppConfig {
   const parsed = EnvSchema.parse({
     ...env,
@@ -240,6 +250,7 @@ export function parseConfig(env: NodeJS.ProcessEnv): AppConfig {
   };
 }
 
+/** Reads `.env` (if present) and process.env into a validated AppConfig. */
 export function loadConfig(): AppConfig {
   loadEnvFile();
   return parseConfig(process.env);

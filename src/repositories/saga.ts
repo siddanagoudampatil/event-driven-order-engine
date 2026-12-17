@@ -1,3 +1,8 @@
+/**
+ * Commits the payment step's outcome (PAID or CANCELLED) together with event deduplication in one
+ * transaction.
+ */
+
 import { randomUUID } from 'node:crypto';
 import {
   GetCommand,
@@ -11,6 +16,7 @@ import type { Order } from '#src/types';
 import { cancellationActions, paidAction } from './orderTransitions';
 import { executeTransaction, TransactionCancelledError, type ExecuteOptions } from './transactions';
 
+/** A delivered event the payment worker has already handled, and what it decided. */
 export const ProcessedEventSchema = z.strictObject({
   eventId: z.uuid(),
   eventType: z.string(),
@@ -20,6 +26,7 @@ export const ProcessedEventSchema = z.strictObject({
 });
 export type ProcessedEvent = z.infer<typeof ProcessedEventSchema>;
 
+/** Table names (and outbox shard count) the saga transaction writes to. */
 export interface SagaTables {
   readonly inventory: string;
   readonly orders: string;
@@ -29,10 +36,12 @@ export interface SagaTables {
   readonly outboxPendingShards: number;
 }
 
+/** The payment step's decision: paid with the provider's reference, or cancelled with a reason. */
 export type SagaDecision =
   | { readonly outcome: 'PAID'; readonly paymentReference: string }
   | { readonly outcome: 'CANCELLED'; readonly cancelReason: string };
 
+/** Everything one saga commit needs: the order, the event being handled, the decision and the time. */
 export interface SagaStep {
   readonly order: Order;
   readonly eventId: string;
@@ -102,7 +111,9 @@ export function buildSagaTransaction(
   return { ClientRequestToken: clientRequestToken, TransactItems: items };
 }
 
+/** Persistence for the payment step: duplicate checks and the atomic outcome write. */
 export interface SagaRepository {
+  /** The ProcessedEvents record for `eventId`, if this event was already handled. */
   getProcessed(eventId: string): Promise<ProcessedEvent | undefined>;
   /**
    * Commits the step or throws: EventAlreadyProcessedError, OrderStateConflictError,
@@ -112,6 +123,7 @@ export interface SagaRepository {
   apply(step: SagaStep): Promise<void>;
 }
 
+/** SagaRepository backed by DynamoDB transactions. */
 export class DynamoSagaRepository implements SagaRepository {
   constructor(
     private readonly clients: { readonly doc: DynamoDBDocumentClient; readonly docNoRetry: DynamoDBDocumentClient },
@@ -120,6 +132,7 @@ export class DynamoSagaRepository implements SagaRepository {
     private readonly execOptions: Pick<ExecuteOptions, 'sleep' | 'random' | 'onRetry'> = {},
   ) {}
 
+  /** Strongly consistent read of the ProcessedEvents record. */
   async getProcessed(eventId: string): Promise<ProcessedEvent | undefined> {
     const out = await this.clients.doc.send(
       new GetCommand({ TableName: this.tables.processedEvents, Key: { eventId }, ConsistentRead: true }),
@@ -127,6 +140,10 @@ export class DynamoSagaRepository implements SagaRepository {
     return out.Item === undefined ? undefined : ProcessedEventSchema.parse(out.Item);
   }
 
+  /**
+   * Runs the saga transaction and maps a cancellation to its cause by action index: ProcessedEvents
+   * first, then the order's status condition, then the stock releases.
+   */
   async apply(step: SagaStep): Promise<void> {
     const input = buildSagaTransaction(this.tables, step, randomUUID());
     const productIds = step.order.items.map((i) => i.productId);

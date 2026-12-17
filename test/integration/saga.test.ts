@@ -1,3 +1,8 @@
+/**
+ * Integration tests for the payment saga against LocalStack: payment, declines, retries,
+ * redelivery and the DLQ.
+ */
+
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, inject, it } from 'vitest';
 import { toEnvelope } from '#src/domain/events';
@@ -7,6 +12,7 @@ import { InventoryContentionError } from '#src/errors';
 import { OutboxRecordSchema } from '#src/types';
 import { Harness, postOrder } from './harness';
 
+/** A product id unique to this run. */
 const pid = (name: string) => `${name}-${randomUUID().slice(0, 8)}`;
 
 describe.skipIf(!inject('localstackReachable'))('payment saga worker against LocalStack', () => {
@@ -24,10 +30,14 @@ describe.skipIf(!inject('localstackReachable'))('payment saga worker against Loc
     await h.purgeQueues();
   });
 
+  /** A fresh simulated provider with the configured decline threshold. */
   const gateway = () => new SimulatedPaymentGateway(h.config.paymentDeclineAboveCents);
+  /** The order as GET /orders/:id returns it. */
   const getOrder = async (id: string) => (await fetch(`${base}/orders/${id}`)).json() as Promise<Record<string, unknown>>;
+  /** The ProcessedEvents records for one order. */
   const processedFor = async (orderId: string) =>
     (await h.scanAll(h.processedEventsTable)).filter((r) => r['orderId'] === orderId);
+  /** The ORDER_CREATED envelope for an order, as the relay would publish it. */
   const envelopeFor = async (orderId: string) => {
     const record = (await h.scanAll(h.tables.outbox)).find(
       (r) => r['orderId'] === orderId && r['eventType'] === 'ORDER_CREATED',

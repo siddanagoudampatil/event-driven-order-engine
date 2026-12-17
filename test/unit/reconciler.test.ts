@@ -1,3 +1,8 @@
+/**
+ * Unit tests for the Reconciler's decisions, its progress past failing pages and its wait between
+ * passes.
+ */
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createLogger } from '#src/logger';
 import type { PaymentLookup, PaymentRecoveryGateway, VoidResult } from '#src/payments/paymentGateway';
@@ -10,6 +15,10 @@ const PAST = '2026-01-01T00:15:00.000Z';
 const FUTURE = '2026-01-01T02:00:00.000Z';
 const ID = '11111111-1111-4111-8111-000000000001';
 
+/**
+ * A stored INVENTORY_RESERVED order whose deadline and check time have passed; `fields` replaces
+ * any field.
+ */
 const record = (fields: Partial<OrderRecord>): OrderRecord => ({
   orderId: ID,
   customerId: 'c',
@@ -24,6 +33,10 @@ const record = (fields: Partial<OrderRecord>): OrderRecord => ({
   ...fields,
 });
 
+/**
+ * A Reconciler whose index returns one order in shard R#0, read back as `stored`, with recording
+ * fakes for the writer and provider.
+ */
 function setup(
   stored: OrderRecord | undefined,
   provider: { lookup?: PaymentLookup | Error; voidAttempt?: VoidResult } = {},
@@ -58,6 +71,7 @@ function setup(
   return { reconciler, writes, voids };
 }
 
+/** A PAYMENT_PENDING order whose payment check is already due. */
 const pending = (fields: Partial<OrderRecord> = {}) =>
   record({ status: 'PAYMENT_PENDING', paymentClaimedAt: '2026-01-01T00:01:00.000Z', reconcileAt: PAST, ...fields });
 
@@ -145,12 +159,17 @@ describe('Reconciler', () => {
  */
 describe('Reconciler progress past a page of failing orders', () => {
   const BATCH = 25;
+  /** The UUID for order `n`; its last 12 digits are `n`. */
   const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
   const FAILING = Array.from({ length: BATCH + 3 }, (_, i) => id(i + 1)); // more than one full page
   const NEWER = Array.from({ length: 4 }, (_, i) => id(100 + i));
-  // reconcileAt rises with n, so every failing order sorts before every newer one.
+  /** reconcileAt rises with n, so every failing order sorts before every newer one. */
   const reconcileAt = (orderId: string) => new Date(Date.parse(PAST) + Number(orderId.slice(-12)) * 1_000).toISOString();
 
+  /**
+   * Builds that shard: a fake index, and a writer that throws for every FAILING order and cancels
+   * the others.
+   */
   function shardFixture() {
     const index = new Map<string, string>([...FAILING, ...NEWER].map((o) => [o, reconcileAt(o)]));
     const queries: Array<{ cursor: CandidateCursor | undefined; orderIds: string[] }> = [];
@@ -229,7 +248,9 @@ describe('Reconciler progress past a page of failing orders', () => {
   it('run() waits the interval after every pass, including a full page where every order failed', async () => {
     const f = shardFixture();
     const events: string[] = [];
+    /** Ends the pending wait; the injected wait replaces it each time it starts. */
     let release: () => void = () => undefined;
+    /** Signals that a wait has begun; the injected wait calls it. */
     let waiting: () => void = () => undefined;
     let waitReached = new Promise<void>((r) => (waiting = r));
     const reconciler = new Reconciler({
@@ -243,6 +264,7 @@ describe('Reconciler progress past a page of failing orders', () => {
       },
     });
     const done = reconciler.run(5_000);
+    /** Lets pending callbacks run once. */
     const settle = () => new Promise((r) => setImmediate(r));
 
     for (let pass = 1; pass <= 3; pass++) {
@@ -262,6 +284,7 @@ describe('Reconciler progress past a page of failing orders', () => {
   it('the default wait holds the next pass for the full interval and still ends early on stop()', async () => {
     vi.useFakeTimers({ now: NOW });
     const f = shardFixture();
+    /** Number of passes so far: each pass queries the index once. */
     const passes = () => f.queries.length;
     const reconciler = new Reconciler(f.deps);
     const done = reconciler.run(1_000);

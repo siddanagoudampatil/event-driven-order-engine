@@ -9,6 +9,7 @@ import { createDynamoClients } from '#src/aws/clients';
 import { loadConfig } from '#src/config';
 import { seedInventory } from './seedData';
 
+/** Seeds the configured Inventory table and prints each product's counters. */
 async function main(): Promise<void> {
   const config = loadConfig();
   if (!config.isLocalStack) {
@@ -29,6 +30,7 @@ async function main(): Promise<void> {
   }
 }
 
+/** A one-line reason for a failed seed, with a hint when LocalStack is not reachable. */
 function describeError(err: unknown): string {
   if (!(err instanceof Error)) return String(err);
   // Connection failures surface as an AggregateError with an empty message and a `code`.

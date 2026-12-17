@@ -1,3 +1,5 @@
+/** Unit tests for line aggregation, the per-order product limit and integer-cent pricing. */
+
 import { describe, expect, it } from 'vitest';
 import { aggregateLines, assertWithinTransactionLimit, priceLines } from '#src/domain/orderMath';
 import { AmountOverflowError, TooManyItemsError } from '#src/errors';
@@ -29,6 +31,7 @@ describe('aggregateLines', () => {
 describe('assertWithinTransactionLimit', () => {
   // Milestone 2: 97 = 100 transaction actions - order Put - outbox Put - idempotency Put.
   it('allows 97 distinct products and rejects 98', () => {
+    /** `n` distinct products, one unit each. */
     const lines = (n: number) => Array.from({ length: n }, (_, i) => ({ productId: `P${i}`, quantity: 1 }));
     expect(() => assertWithinTransactionLimit(lines(97))).not.toThrow();
     expect(() => assertWithinTransactionLimit(lines(98))).toThrow(TooManyItemsError);

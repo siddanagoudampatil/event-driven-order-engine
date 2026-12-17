@@ -1,3 +1,8 @@
+/**
+ * AWS SDK client construction for DynamoDB and SQS, with LocalStack endpoint and credential
+ * handling.
+ */
+
 import { DynamoDBClient, type DynamoDBClientConfig } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { GetQueueUrlCommand, SQSClient } from '@aws-sdk/client-sqs';
@@ -18,9 +23,14 @@ import type { AppConfig } from '#src/config';
 export interface DynamoClients {
   readonly doc: DynamoDBDocumentClient;
   readonly docNoRetry: DynamoDBDocumentClient;
+  /** Closes both underlying clients. */
   destroy(): void;
 }
 
+/**
+ * The shared DynamoDB client settings: region, endpoint, timeouts and, for LocalStack only, dummy
+ * credentials.
+ */
 export function buildDynamoClientConfig(config: AppConfig): DynamoDBClientConfig {
   const base: DynamoDBClientConfig = {
     region: config.region,
@@ -46,6 +56,7 @@ const translateConfig = {
   marshallOptions: { removeUndefinedValues: true },
 } as const;
 
+/** Builds the retrying and non-retrying Document Clients described on DynamoClients. */
 export function createDynamoClients(config: AppConfig): DynamoClients {
   const base = buildDynamoClientConfig(config);
   const raw = new DynamoDBClient(base);
@@ -53,6 +64,7 @@ export function createDynamoClients(config: AppConfig): DynamoClients {
   return {
     doc: DynamoDBDocumentClient.from(raw, translateConfig),
     docNoRetry: DynamoDBDocumentClient.from(rawNoRetry, translateConfig),
+    /** Closes both underlying clients and their sockets. */
     destroy() {
       raw.destroy();
       rawNoRetry.destroy();
@@ -76,6 +88,7 @@ export function createSqsClient(config: AppConfig): SQSClient {
   });
 }
 
+/** Looks up a queue's URL by name, failing if the queue does not exist. */
 export async function resolveQueueUrl(sqs: SQSClient, queueName: string): Promise<string> {
   const out = await sqs.send(new GetQueueUrlCommand({ QueueName: queueName }));
   if (out.QueueUrl === undefined) throw new Error(`Queue ${queueName} not found`);

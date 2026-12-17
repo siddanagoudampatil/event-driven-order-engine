@@ -1,3 +1,5 @@
+/** Reads products and prices from the Inventory table. */
+
 import { BatchGetCommand, GetCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { InventoryLookupIncompleteError, MalformedInventoryError, ProductNotFoundError } from '#src/errors';
 import { InventorySchema, type Inventory } from '#src/types';
@@ -16,6 +18,7 @@ export interface InventoryRepository {
   getRawItem(productId: string): Promise<Record<string, unknown> | undefined>;
 }
 
+/** The DynamoDB client the inventory reads use. */
 export interface InventoryRepositoryClients {
   /** Default SDK retries: reads only. */
   readonly doc: DynamoDBDocumentClient;
@@ -41,6 +44,7 @@ export function parseInventoryItem(raw: Record<string, unknown>): Inventory {
 }
 
 
+/** InventoryRepository backed by the Inventory table, with bounded retries for BatchGet. */
 export class DynamoInventoryRepository implements InventoryRepository {
   constructor(
     private readonly clients: InventoryRepositoryClients,
@@ -49,6 +53,7 @@ export class DynamoInventoryRepository implements InventoryRepository {
       new Promise((resolve) => setTimeout(resolve, ms)),
   ) {}
 
+  /** Looks up prices in chunks of 100 keys and throws ProductNotFoundError for any id that does not exist. */
   async getPrices(productIds: readonly string[]): Promise<Map<string, number>> {
     const unique = [...new Set(productIds)];
     const prices = new Map<string, number>();

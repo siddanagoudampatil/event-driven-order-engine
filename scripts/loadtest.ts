@@ -94,6 +94,7 @@ export function assertSafeEndpoint(raw: string | undefined): URL {
   return url;
 }
 
+/** Reads a port from the environment, refusing privileged ports and the dev LocalStack port. */
 export function parsePort(name: string, raw: string | undefined, fallback: number): number {
   const port = raw === undefined || raw === '' ? fallback : Number(raw);
   if (!Number.isInteger(port) || port < 1024 || port > 65_535) throw new Error(`refusing: ${name}=${raw} is not a port in 1024-65535`);
@@ -101,6 +102,7 @@ export function parsePort(name: string, raw: string | undefined, fallback: numbe
   return port;
 }
 
+/** The median of a non-empty list; the mean of the two middle values when the count is even. */
 export function median(values: readonly number[]): number {
   if (values.length === 0) throw new Error('median of no values');
   const s = [...values].sort((a, b) => a - b);
@@ -108,6 +110,7 @@ export function median(values: readonly number[]): number {
   return s.length % 2 === 1 ? (s[mid] as number) : ((s[mid - 1] as number) + (s[mid] as number)) / 2;
 }
 
+/** The per-run figures the report publishes. */
 export interface RunSummary {
   totalResponses: number;
   created201: number;
@@ -151,7 +154,9 @@ export function summarizeRun(r: AutocannonResult): RunSummary {
   };
 }
 
+/** Runs a command and returns its trimmed stdout, throwing if it fails. */
 const sh = (cmd: string, args: string[]) => execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+/** Like sh, but returns `fallback` if the command fails. */
 const shOr = (cmd: string, args: string[], fallback: string) => {
   try {
     return sh(cmd, args);
@@ -159,8 +164,10 @@ const shOr = (cmd: string, args: string[], fallback: string) => {
     return fallback;
   }
 };
+/** Resolves after `ms` milliseconds. */
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** Whether something already accepts TCP connections on 127.0.0.1:`port`. */
 function portInUse(port: number): Promise<boolean> {
   return new Promise((done) => {
     const socket = createConnection({ host: '127.0.0.1', port });
@@ -169,6 +176,10 @@ function portInUse(port: number): Promise<boolean> {
   });
 }
 
+/**
+ * Starts the isolated stack, runs the benchmark and the fixed-stock check, writes the report and
+ * always cleans up.
+ */
 async function main(): Promise<void> {
   const runId = `${Date.now().toString(36)}${randomUUID().slice(0, 4)}`.toUpperCase();
   const lsPort = parsePort('LOADTEST_LOCALSTACK_PORT', process.env['LOADTEST_LOCALSTACK_PORT'], 4599);
@@ -190,6 +201,7 @@ async function main(): Promise<void> {
   let containerStarted = false;
   let api: ChildProcess | undefined;
   let clients: ReturnType<typeof createDynamoClients> | undefined;
+  /** Stops only what this run started: the API process, then the container. Safe to call twice. */
   const cleanup = async () => {
     clients?.destroy();
     clients = undefined;
@@ -206,6 +218,7 @@ async function main(): Promise<void> {
       console.log(`removed ${container}`);
     }
   };
+  /** On Ctrl-C or SIGTERM, cleans up before exiting. */
   const onSignal = (signal: NodeJS.Signals) => {
     console.error(`\n${signal}: stopping the API and removing ${container}`);
     void cleanup().then(() => process.exit(130));
@@ -228,9 +241,12 @@ async function main(): Promise<void> {
     // Only the endpoint is taken from here: no other environment reaches the benchmark's config.
     const config = parseConfig({ AWS_ENDPOINT: endpoint });
     clients = createDynamoClients(config);
+    /** Benchmark product ids are namespaced by run id, so runs never share stock. */
     const product = (name: string) => `LOADTEST-${runId}-${name}`;
+    /** Seeds one benchmark product with the given stock. */
     const seed = (productId: string, stock: number) =>
       seedInventory(clients!.doc, config.inventoryTable, [{ productId, stock, priceCents: PRICE_CENTS }]);
+    /** Strongly consistent read of one inventory item. */
     const readInventory = async (productId: string) =>
       (await clients!.doc.send(new GetCommand({ TableName: config.inventoryTable, Key: { productId }, ConsistentRead: true }))).Item;
 
@@ -257,6 +273,7 @@ async function main(): Promise<void> {
     }
     console.log(`API ready at ${apiUrl} (node dist/server.js, LOG_LEVEL=warn)`);
 
+    /** The autocannon request template: one POST /orders for 1 unit of `productId`. */
     const orderRequests = (productId: string, onResponse?: (status: number, body: string) => void): AutocannonRequest[] => [
       {
         method: 'POST',
@@ -268,6 +285,7 @@ async function main(): Promise<void> {
         ...(onResponse === undefined ? {} : { onResponse }),
       },
     ];
+    /** One autocannon run against the API with the shared connection settings. */
     const bench = (title: string, productId: string, extra: Record<string, unknown>, onResponse?: (s: number, b: string) => void) =>
       autocannon({ title, url: apiUrl, connections: CONNECTIONS, pipelining: 1, timeout: 10, requests: orderRequests(productId, onResponse), ...extra });
 

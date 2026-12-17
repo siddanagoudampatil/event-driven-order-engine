@@ -1,8 +1,14 @@
+/**
+ * The order state machine as data: which status changes exist, who may make them and under which
+ * write condition.
+ */
+
 import type { OrderStatus } from '#src/types';
 
 /** Who may perform a transition. Every transition is a conditional write on the current status. */
 export type TransitionOwner = 'api' | 'worker' | 'reconciler';
 
+/** One allowed status change and the conditional write that guards it. */
 export interface OrderTransition {
   /** `null`: the order is created in `to`. */
   readonly from: OrderStatus | null;
@@ -63,10 +69,12 @@ export const ORDER_TRANSITIONS: readonly OrderTransition[] = [
   },
 ];
 
+/** The transition from `from` to `to`, or undefined if the state machine does not allow it. */
 export function findTransition(from: OrderStatus | null, to: OrderStatus): OrderTransition | undefined {
   return ORDER_TRANSITIONS.find((t) => t.from === from && t.to === to);
 }
 
+/** Whether the transition exists and, when `owner` is given, whether that component may perform it. */
 export function isAllowedTransition(from: OrderStatus | null, to: OrderStatus, owner?: TransitionOwner): boolean {
   const t = findTransition(from, to);
   return t !== undefined && (owner === undefined || t.owners.includes(owner));

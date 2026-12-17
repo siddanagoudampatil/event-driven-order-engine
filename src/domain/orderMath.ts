@@ -1,6 +1,12 @@
+/**
+ * Pure order arithmetic: merging duplicate lines, enforcing the transaction size limit and pricing
+ * in integer cents.
+ */
+
 import { AmountOverflowError, TooManyItemsError } from '#src/errors';
 import { MAX_DISTINCT_PRODUCTS_PER_ORDER, type OrderItem } from '#src/types';
 
+/** One product and the total quantity to reserve or release for it. */
 export interface ReservationLine {
   readonly productId: string;
   readonly quantity: number;
@@ -26,6 +32,7 @@ export function aggregateLines(
   return [...totals].map(([productId, quantity]) => ({ productId, quantity }));
 }
 
+/** Throws TooManyItemsError when the order has more distinct products than one transaction can reserve. */
 export function assertWithinTransactionLimit(
   lines: readonly ReservationLine[],
   limit = MAX_DISTINCT_PRODUCTS_PER_ORDER,

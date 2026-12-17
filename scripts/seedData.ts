@@ -5,12 +5,14 @@
 import { PutCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { InventorySchema, type Inventory } from '#src/types';
 
+/** One product to seed: its id, starting stock and price. */
 export interface SeedProduct {
   readonly productId: string;
   readonly stock: number;
   readonly priceCents: number;
 }
 
+/** The default demo catalogue that `npm run seed` writes. */
 export const SEED_PRODUCTS: readonly SeedProduct[] = [
   { productId: 'FLASH-001', stock: 100, priceCents: 1999 },
   { productId: 'WIDGET-002', stock: 50, priceCents: 1250 },

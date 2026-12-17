@@ -1,3 +1,8 @@
+/**
+ * Idempotency-Key support: key format, hashing of keys and request bodies, and reads of stored key
+ * records.
+ */
+
 import { createHash } from 'node:crypto';
 import { GetCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { aggregateLines } from '#src/domain/orderMath';
@@ -10,6 +15,7 @@ import { IdempotencyRecordSchema, type CreateOrderInput, type IdempotencyRecord 
  */
 export const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9._:-]{8,128}$/;
 
+/** Hex SHA-256 of a UTF-8 string. */
 const sha256 = (s: string) => createHash('sha256').update(s, 'utf8').digest('hex');
 
 /** The stored and logged identity of a key. The raw key is never persisted or logged. */
@@ -35,10 +41,13 @@ export function isActive(record: IdempotencyRecord, nowEpochSeconds: number): bo
   return record.expiresAtEpochSeconds > nowEpochSeconds;
 }
 
+/** Read access to stored idempotency records, keyed by the hash of the client's key. */
 export interface IdempotencyRepository {
+  /** The record for `keyHash`, or undefined if none is stored. */
   get(keyHash: string): Promise<IdempotencyRecord | undefined>;
 }
 
+/** IdempotencyRepository backed by the IdempotencyKeys table. */
 export class DynamoIdempotencyRepository implements IdempotencyRepository {
   constructor(
     private readonly clients: { readonly doc: DynamoDBDocumentClient },

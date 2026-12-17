@@ -1,3 +1,5 @@
+/** Unit tests for the order state machine table and the event and shard helpers built on it. */
+
 import { describe, expect, it } from 'vitest';
 import {
   cancellationEventId,

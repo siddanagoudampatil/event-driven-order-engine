@@ -1,3 +1,5 @@
+/** Storage for the simulated payment provider's attempts, in memory or in DynamoDB. */
+
 import { GetCommand, PutCommand, UpdateCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { z } from 'zod';
 import { errorName } from '#src/repositories/dynamoErrors';
@@ -23,11 +25,14 @@ export const PaymentAttemptSchema = z.strictObject({
 });
 export type PaymentAttempt = z.infer<typeof PaymentAttemptSchema>;
 
+/** The final outcome the provider records for an attempt. */
 export type FinalOutcome =
   | { readonly status: 'approved'; readonly reference: string }
   | { readonly status: 'declined'; readonly reason: string };
 
+/** The simulated provider's attempt records, keyed by idempotency key. */
 export interface PaymentAttemptStore {
+  /** The attempt for `key`, or undefined if none was started. */
   get(key: string): Promise<PaymentAttempt | undefined>;
   /** Creates an IN_FLIGHT attempt if none exists. False if one already exists. */
   begin(key: string, startedAt: string): Promise<boolean>;
@@ -41,17 +46,20 @@ export interface PaymentAttemptStore {
 export class InMemoryPaymentAttemptStore implements PaymentAttemptStore {
   private readonly attempts = new Map<string, PaymentAttempt>();
 
+  /** Returns a copy, so callers cannot change the stored attempt. */
   async get(key: string): Promise<PaymentAttempt | undefined> {
     const a = this.attempts.get(key);
     return a === undefined ? undefined : { ...a };
   }
 
+  /** Records an IN_FLIGHT attempt unless the key already has one. */
   async begin(key: string, startedAt: string): Promise<boolean> {
     if (this.attempts.has(key)) return false;
     this.attempts.set(key, { idempotencyKey: key, state: 'IN_FLIGHT', startedAt });
     return true;
   }
 
+  /** Records the outcome only if the attempt is still IN_FLIGHT. */
   async finalize(key: string, outcome: FinalOutcome, at: string): Promise<boolean> {
     const a = this.attempts.get(key);
     if (a?.state !== 'IN_FLIGHT') return false;
@@ -59,6 +67,7 @@ export class InMemoryPaymentAttemptStore implements PaymentAttemptStore {
     return true;
   }
 
+  /** Voids the key if it has no attempt, or an IN_FLIGHT one that started at or before `staleBefore`. */
   async void(key: string, at: string, staleBefore: string): Promise<boolean> {
     const a = this.attempts.get(key);
     if (a !== undefined && !(a.state === 'IN_FLIGHT' && a.startedAt <= staleBefore)) return false;
@@ -74,6 +83,7 @@ export class DynamoPaymentAttemptStore implements PaymentAttemptStore {
     private readonly tableName: string,
   ) {}
 
+  /** Strongly consistent read, so the worker and reconciler see each other's latest writes. */
   async get(key: string): Promise<PaymentAttempt | undefined> {
     const out = await this.doc.send(
       new GetCommand({ TableName: this.tableName, Key: { idempotencyKey: key }, ConsistentRead: true }),
@@ -81,6 +91,7 @@ export class DynamoPaymentAttemptStore implements PaymentAttemptStore {
     return out.Item === undefined ? undefined : PaymentAttemptSchema.parse(out.Item);
   }
 
+  /** Creates the IN_FLIGHT item with a put conditioned on the key being absent. */
   begin(key: string, startedAt: string): Promise<boolean> {
     const item: PaymentAttempt = { idempotencyKey: key, state: 'IN_FLIGHT', startedAt };
     return conditional(
@@ -94,6 +105,7 @@ export class DynamoPaymentAttemptStore implements PaymentAttemptStore {
     );
   }
 
+  /** Writes the outcome with an update conditioned on state IN_FLIGHT, so it cannot overwrite a void. */
   finalize(key: string, outcome: FinalOutcome, at: string): Promise<boolean> {
     const fields = finalFields(outcome);
     const detail = outcome.status === 'approved' ? 'reference' : 'reason';
@@ -117,6 +129,10 @@ export class DynamoPaymentAttemptStore implements PaymentAttemptStore {
     );
   }
 
+  /**
+   * Marks the key VOIDED in one conditional update that requires no attempt, or a stale IN_FLIGHT one.
+   * Because finalize requires IN_FLIGHT, at most one of the void and a late finalize can succeed.
+   */
   void(key: string, at: string, staleBefore: string): Promise<boolean> {
     return conditional(
       this.doc.send(
@@ -133,12 +149,17 @@ export class DynamoPaymentAttemptStore implements PaymentAttemptStore {
   }
 }
 
+/** The state and detail fields to store for a final outcome. */
 function finalFields(outcome: FinalOutcome): Pick<PaymentAttempt, 'state' | 'reference' | 'reason'> {
   return outcome.status === 'approved'
     ? { state: 'APPROVED', reference: outcome.reference }
     : { state: 'DECLINED', reason: outcome.reason };
 }
 
+/**
+ * Awaits a conditional write: true if it applied, false if its condition failed; other errors are
+ * rethrown.
+ */
 async function conditional(write: Promise<unknown>): Promise<boolean> {
   try {
     await write;

@@ -9,8 +9,10 @@ import { burstPostOrders, Harness } from './harness';
  * drain every event with a subset of customers declined. Checkpoints are separate: the whole POST
  * burst is finished and verified before the relay or worker start.
  */
+
 const TOTAL_REQUESTS = 500;
 const STOCK = 100;
+/** Every fourth request uses a `decline-` customer, which the simulated provider declines. */
 const isDecline = (i: number) => i % 4 === 0;
 
 describe.skipIf(!inject('localstackReachable'))('concurrency + payment saga (LocalStack)', () => {
@@ -79,6 +81,7 @@ describe.skipIf(!inject('localstackReachable'))('concurrency + payment saga (Loc
   });
 });
 
+/** How many times each value occurs. */
 function count(values: readonly string[]): Record<string, number> {
   const out: Record<string, number> = {};
   for (const v of values) out[v] = (out[v] ?? 0) + 1;

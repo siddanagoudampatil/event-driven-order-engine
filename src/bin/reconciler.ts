@@ -1,3 +1,5 @@
+/** Entry point for the reconciler process. */
+
 import { createDynamoClients } from '#src/aws/clients';
 import { loadConfig } from '#src/config';
 import { createLogger } from '#src/logger';

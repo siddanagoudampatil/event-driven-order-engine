@@ -10,6 +10,7 @@
  * are handled by the repositories before falling back to these helpers.
  */
 
+/** The `name` of an error-like value, or undefined if it has none. */
 export function errorName(err: unknown): string | undefined {
   if (typeof err === 'object' && err !== null && 'name' in err) {
     const name = (err as { name: unknown }).name;
@@ -83,6 +84,7 @@ export function isConnectionNotEstablished(err: unknown): boolean {
   );
 }
 
+/** Whether `image` is a non-empty item image, as returned with a failed condition on an existing item. */
 export function hasItemImage(image: unknown): image is Record<string, unknown> {
   return typeof image === 'object' && image !== null && Object.keys(image).length > 0;
 }

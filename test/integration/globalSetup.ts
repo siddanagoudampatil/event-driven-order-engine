@@ -1,3 +1,5 @@
+/** Vitest global setup for the integration project: checks once whether LocalStack is reachable. */
+
 import type { TestProject } from 'vitest/node' with { 'resolution-mode': 'import' };
 // Relative on purpose: Vitest loads globalSetup outside the test environment, where the "source"
 // condition for #src/* does not apply. src/config.ts imports only node: builtins and zod. This is

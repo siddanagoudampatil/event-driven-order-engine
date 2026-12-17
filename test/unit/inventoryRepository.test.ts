@@ -3,9 +3,13 @@ import { describe, expect, it } from 'vitest';
 import { InventoryLookupIncompleteError, MalformedInventoryError, ProductNotFoundError } from '#src/errors';
 import { DynamoInventoryRepository } from '#src/repositories/inventory';
 
-// Reservation/release writes moved into transactions in milestone 2; their shape and failure
-// classification are covered by test/unit/orderCreation.test.ts. This file keeps the read path.
+/**
+ * Unit tests for the inventory read path (getPrices). Reservation/release writes moved into
+ * transactions in milestone 2; their shape and failure classification are covered by
+ * test/unit/orderCreation.test.ts.
+ */
 
+/** A repository over a fake DynamoDB client that answers with `handler` and records every command. */
 function setup(handler: (command: object) => unknown) {
   const calls: Array<{ command: object }> = [];
   const doc = {
@@ -19,6 +23,7 @@ function setup(handler: (command: object) => unknown) {
 }
 
 const NOW = '2026-01-01T00:00:00.000Z';
+/** A well-formed inventory item with the given counters. */
 const item = (productId: string, available: number, reserved = 0) => ({
   productId,
   stock: available + reserved,

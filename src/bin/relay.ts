@@ -1,3 +1,5 @@
+/** Entry point for the outbox relay process. */
+
 import { createDynamoClients, createSqsClient, resolveQueueUrl } from '#src/aws/clients';
 import { loadConfig } from '#src/config';
 import { createLogger } from '#src/logger';

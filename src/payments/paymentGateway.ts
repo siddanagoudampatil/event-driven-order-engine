@@ -1,3 +1,8 @@
+/**
+ * The payment provider interfaces and the deterministic simulated provider used in place of a real
+ * one.
+ */
+
 import { createHash } from 'node:crypto';
 import {
   InMemoryPaymentAttemptStore,
@@ -6,6 +11,7 @@ import {
   type PaymentAttemptStore,
 } from './paymentAttemptStore';
 
+/** One charge for an order, identified by its stable idempotency key. */
 export interface ChargeRequest {
   /**
    * Stable per order (`order-<orderId>`). A real provider must honour it: repeated calls with the
@@ -20,6 +26,7 @@ export interface ChargeRequest {
   readonly deliveryAttempt: number;
 }
 
+/** A charge ends approved with a reference or declined with a reason. */
 export type ChargeResult = FinalOutcome;
 
 /** Decline reason for a key that was voided before any charge could happen. */
@@ -51,15 +58,19 @@ export class TransientPaymentError extends Error {
 
 /** What the payment worker needs. */
 export interface PaymentGateway {
+  /** Charges once per idempotency key; a repeated call returns the original outcome. */
   charge(request: ChargeRequest): Promise<ChargeResult>;
 }
 
 /** What the reconciler needs to resolve a stuck PAYMENT_PENDING order, with the same key. */
 export interface PaymentRecoveryGateway {
+  /** What the provider currently knows about the key. */
   lookup(idempotencyKey: string): Promise<PaymentLookup>;
+  /** Tries to make sure the key can never charge; see VoidResult. */
   voidAttempt(idempotencyKey: string): Promise<VoidResult>;
 }
 
+/** Configuration and test hooks for SimulatedPaymentGateway. */
 export interface SimulatedPaymentGatewayOptions {
   /** Where attempts are recorded. Default: in memory (one process). The binaries use DynamoDB. */
   readonly store?: PaymentAttemptStore;
@@ -112,6 +123,11 @@ export class SimulatedPaymentGateway implements PaymentGateway, PaymentRecoveryG
     return this.finalized.size;
   }
 
+  /**
+   * Replays a recorded outcome, or begins one attempt for the key and decides it. A concurrent
+   * call for the same key waits for that attempt instead of starting a second one, so a key can
+   * charge at most once. If the attempt was voided before it finalized, nothing was charged.
+   */
   async charge(request: ChargeRequest): Promise<ChargeResult> {
     this.calls.push(request);
     const key = request.idempotencyKey;
@@ -143,12 +159,14 @@ export class SimulatedPaymentGateway implements PaymentGateway, PaymentRecoveryG
     return (after === undefined ? undefined : outcomeOf(after)) ?? { status: 'declined', reason: PAYMENT_VOIDED };
   }
 
+  /** Reports the key's outcome, or that it is in flight and whether its attempt window has passed. */
   async lookup(idempotencyKey: string): Promise<PaymentLookup> {
     const attempt = await this.store.get(idempotencyKey);
     if (attempt === undefined) return { status: 'not_found' };
     return outcomeOf(attempt) ?? { status: 'in_flight', startedAt: attempt.startedAt, voidable: this.isStale(attempt) };
   }
 
+  /** Voids the key if no attempt can still charge; otherwise reports the outcome or the active attempt. */
   async voidAttempt(idempotencyKey: string): Promise<VoidResult> {
     const now = this.now();
     const staleBefore = new Date(now.getTime() - this.attemptWindowMs).toISOString();
@@ -159,10 +177,12 @@ export class SimulatedPaymentGateway implements PaymentGateway, PaymentRecoveryG
     return outcomeOf(attempt) ?? { status: 'in_flight', startedAt: attempt.startedAt, voidable: false };
   }
 
+  /** Whether the attempt started at least one attempt window ago, so it can no longer charge. */
   private isStale(attempt: PaymentAttempt): boolean {
     return new Date(attempt.startedAt).getTime() <= this.now().getTime() - this.attemptWindowMs;
   }
 
+  /** The simulated decision: decline for `decline-` customers or amounts over the limit, else approve. */
   private decide(request: ChargeRequest): ChargeResult {
     if (request.customerId.startsWith('decline-')) return { status: 'declined', reason: 'PAYMENT_DECLINED' };
     if (request.amountCents > this.declineAboveCents) return { status: 'declined', reason: 'AMOUNT_LIMIT_EXCEEDED' };
@@ -171,6 +191,7 @@ export class SimulatedPaymentGateway implements PaymentGateway, PaymentRecoveryG
   }
 }
 
+/** The final outcome recorded on an attempt, or undefined while it is IN_FLIGHT. */
 function outcomeOf(attempt: PaymentAttempt): ChargeResult | undefined {
   switch (attempt.state) {
     case 'APPROVED':
@@ -184,4 +205,5 @@ function outcomeOf(attempt: PaymentAttempt): ChargeResult | undefined {
   }
 }
 
+/** The provider idempotency key for an order, shared by the worker and the reconciler. */
 export const paymentIdempotencyKey = (orderId: string) => `order-${orderId}`;

@@ -1,3 +1,8 @@
+/**
+ * Unit tests for the import-path guard (scripts/importGuard.ts), including a check of this
+ * repository itself.
+ */
+
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { ALLOWED_PARENT_RELATIVE, checkFile, findImportViolations, formatViolations } from '#scripts/importGuard';

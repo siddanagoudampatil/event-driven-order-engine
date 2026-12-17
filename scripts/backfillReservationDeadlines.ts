@@ -18,6 +18,7 @@ import { loadConfig } from '#src/config';
 import { reconcileShardFor } from '#src/domain/events';
 import { errorName } from '#src/repositories/dynamoErrors';
 
+/** What one backfill run found and changed. */
 export interface BackfillResult {
   /** Items the scan returned that matched the filter. */
   readonly matched: number;
@@ -26,6 +27,10 @@ export interface BackfillResult {
   readonly skipped: number;
 }
 
+/**
+ * Scans Orders and gives each matching order its deadline and index keys; `dryRun` only logs what
+ * it would set.
+ */
 export async function backfillReservationDeadlines(
   doc: DynamoDBDocumentClient,
   ordersTable: string,
@@ -79,6 +84,7 @@ export async function backfillReservationDeadlines(
   return { matched, updated, skipped };
 }
 
+/** Runs the backfill against the configured Orders table; `--dry-run` writes nothing. */
 async function main(): Promise<void> {
   const config = loadConfig();
   const dryRun = process.argv.includes('--dry-run');

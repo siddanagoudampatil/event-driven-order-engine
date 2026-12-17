@@ -1,3 +1,8 @@
+/**
+ * Unit tests that each transition write uses the condition the lifecycle table defines, and fits
+ * the transaction limit.
+ */
+
 import { describe, expect, it } from 'vitest';
 import { cancellationEventId } from '#src/domain/events';
 import { findTransition } from '#src/domain/orderLifecycle';
@@ -11,6 +16,7 @@ import type { Order } from '#src/types';
 
 const TABLES = { inventory: 'Inventory', orders: 'Orders', outbox: 'Outbox' };
 const NOW = '2026-01-01T00:20:00.000Z';
+/** An INVENTORY_RESERVED order with `lines` products. */
 const order = (lines: number): Order => ({
   orderId: '11111111-1111-4111-8111-111111111111',
   customerId: 'c',
