@@ -1,7 +1,7 @@
 {
   "name": "event-driven-order-engine",
   "version": "0.1.0",
-  "description": "Order API with oversell-safe inventory reservations, built with Node.js, TypeScript, DynamoDB, and LocalStack",
+  "description": "Event-driven order API with atomic inventory reservations, a transactional outbox, and payment recovery.",
   "private": true,
   "main": "dist/app.js",
   "types": "dist/app.d.ts",

@@ -4,6 +4,13 @@
 
 An order backend in Node.js and TypeScript that prevents overselling under concurrent requests and runs a payment saga over SQS with at-least-once delivery, verified against LocalStack 4.4.0 with a simulated payment provider (no AWS deployment, no real payments).
 
+## Results
+
+- **No oversell under contention:** in a LocalStack integration test, 500 concurrent single-unit order requests competing for 100 units in stock produced exactly 100 successful orders (`201`) and 400 insufficient-stock responses (`409`). [Evidence](#guarantees-and-evidence).
+- **Recovery is tested:** duplicate deliveries, a relay crash between sending and clearing an event, and a worker that dies after the provider records a payment attempt each leave the order with at most one payment and a single inventory effect. [Evidence](#guarantees-and-evidence).
+
+These results come from LocalStack and a simulated payment provider, not AWS or a real payment service ([Known limits](#known-limits)).
+
 ## Architecture
 
 ```mermaid
@@ -43,7 +50,7 @@ Each guarantee is checked by an automated test against LocalStack 4.4.0, unless 
 
 | Guarantee | Test file | What the test checks |
 |---|---|---|
-| **No oversell** | [`test/integration/concurrency.test.ts`](test/integration/concurrency.test.ts) | 500 concurrent `POST /orders` for 1 unit each, against 100 in stock, through the real HTTP API on LocalStack: exactly 100 × `201` and 400 × `409 INSUFFICIENT_STOCK`, no other status; final counters `stock=100, reserved=100, available=0` (consistent read); one outbox record per created order. |
+| **No oversell** | [`test/integration/concurrency.test.ts`](test/integration/concurrency.test.ts) | The [500-request result](#results), sent concurrently through the real HTTP API on LocalStack, with each `409` being `INSUFFICIENT_STOCK` and no other status; final counters `stock=100, reserved=100, available=0` (consistent read); one outbox record per created order. |
 | **Idempotent POSTs** | [`test/integration/idempotency.test.ts`](test/integration/idempotency.test.ts) | 50 concurrent POSTs with the same key and body, and 1 unit in stock: one `201` and 49 × `200` with the same `orderId`, one reservation, one event. The same key with a different body: `422`, nothing reserved. An equivalent body (reordered or split lines) replays the original order. |
 | **At-least-once delivery, single inventory effect** | [`test/integration/saga.test.ts`](test/integration/saga.test.ts) | A declined order's event delivered twice, then a third time: one `cancelled` outcome, the stock of both products returned once, one `ProcessedEvents` record. |
 | | [`test/integration/relay.test.ts`](test/integration/relay.test.ts) | The relay crashes after sending and before clearing: the event is re-sent with the same `eventId` and the worker applies it once. |
@@ -74,7 +81,7 @@ These numbers reflect LocalStack running in Docker on one laptop. They are not A
 - **Other checks:** `npm ci` and `npm audit --audit-level=high` reported 0 vulnerabilities; typecheck and `npm run check:imports` passed.
 - **Variable splits in that run:** the saga burst ended 75 PAID / 25 CANCELLED, and the 100-order reconciliation race 10 PAID / 90 CANCELLED, with counters matching. These splits vary from run to run, and the tests assert the invariants, not the splits.
 
-**Hosted CI**, separately: GitHub Actions runs the same suite on Ubuntu with Node 20.19.0 and Node 24.x, each against its own LocalStack 4.4.0. For `5a3d3fc` on main, [run 49592021893](https://github.com/siddanagoudampatil/event-driven-order-engine/actions/runs/49592021893) passed both jobs with 293 tests each, 0 skipped.
+**Hosted CI**, separately: GitHub Actions runs the same suite on Ubuntu with Node 20.19.0 and Node 24.x, each against its own LocalStack 4.4.0 with the simulated payment provider. The latest run on main, [run 50024891637](https://github.com/siddanagoudampatil/event-driven-order-engine/actions/runs/50024891637) for `8d0abfb` on 2026-12-17, passed both jobs (Node 20.19.0 and Node 24.22.3) with 293 tests each, 0 skipped.
 
 ### Coverage
 
@@ -121,9 +128,9 @@ How to read the table:
 - **What limits it:** with 50 connections and about 270 ms per request, throughput is about 50 / 0.27 s ≈ 185 req/s. Latency is dominated by LocalStack's transaction handling, so this measures the emulator more than the API.
 
 **Fixed-stock check** (separate, same instance):
-- **Setup:** 500 attempts at 50 connections for a product with stock 100.
-- **Responses:** 100 × `201` and 400 × `409 INSUFFICIENT_STOCK`, with each 409 naming that product. Nothing else, and no timeouts or connection errors.
-- **Final counters:** `stock=100, reserved=100, available=0`, so there was no oversell.
+- **Setup:** the [no-oversell scenario](#results) again, at 50 connections through autocannon.
+- **Responses:** the same split of `201` and `409 INSUFFICIENT_STOCK`, with each 409 naming that product. Nothing else, and no timeouts or connection errors.
+- **Final counters:** `reserved` equal to the starting stock and `available=0`, so there was no oversell.
 
 Raw autocannon results, warm-up included, are in [`measurements/loadtest-25d9c10.json`](measurements/loadtest-25d9c10.json).
 
